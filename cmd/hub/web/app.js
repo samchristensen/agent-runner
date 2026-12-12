@@ -325,6 +325,18 @@ function workerStrip(t) {
   return `<details class="worker-box" ${open ? "open" : ""}><summary><span class="vmname">🖥 ${esc(t.worker_vm)}</span><span class="wstate ${st}">${WSTATE[st] || esc(st)}</span></summary><div class="worker">${term}${btns.join("")}</div></details>`;
 }
 
+// Merge policy of a hub task (see cmd/hub/merge.go): the gate on GitHub
+// asks the hub, and only you can change the answer here.
+const MERGE_LABEL = { auto: "🔓 Auto-merge", ask: "🔒 Merge needs your approval", approved: "✅ Merge approved" };
+function mergeStrip(t) {
+  if (!t.worker_vm || !t.repo || !t.merge) return "";
+  const btns = [];
+  if (t.merge_pending_sha) btns.push(`<button class="wbtn primary" data-merge="approve" title="Lets exactly this commit merge; a later push needs approving again">Approve merge${t.merge_pending_pr ? ` of PR #${t.merge_pending_pr}` : ""} (${esc(t.merge_pending_sha.slice(0, 7))})</button>`);
+  if (t.merge !== "auto") btns.push(`<button class="wbtn" data-merge="auto">Allow auto-merge</button>`);
+  if (t.merge !== "ask") btns.push(`<button class="wbtn" data-merge="ask">Require my approval</button>`);
+  return `<div class="merge-box"><b>${MERGE_LABEL[t.merge] || esc(t.merge)}</b><span class="why">${esc(t.merge_reason)}</span>${btns.join("")}</div>`;
+}
+
 // ---------- thread ----------
 function renderThread() {
   const t = state.thread;
@@ -341,6 +353,7 @@ function renderThread() {
       <span class="m-hide">#${t.id}</span>
     </div>
     ${chips(t.artifacts)}
+    ${mergeStrip(t)}
     ${workerStrip(t)}`;
 
   // What's going on, in one line, above the conversation.
@@ -833,6 +846,18 @@ document.addEventListener("toggle", (ev) => {
 
 // Worker controls in the thread header.
 $("#thread-head").addEventListener("click", async (ev) => {
+  const merge = ev.target.dataset?.merge;
+  if (merge && state.current) {
+    ev.target.disabled = true;
+    try {
+      await api(`/api/threads/${state.current}/merge`, { method: "POST", body: JSON.stringify({ action: merge }) });
+      await loadThread(state.current);
+    } catch (e) {
+      alert(`Couldn't change the merge setting: ${e.message}`);
+      ev.target.disabled = false;
+    }
+    return;
+  }
   const action = ev.target.dataset?.worker;
   if (!action || !state.current) return;
   if (action === "delete" && !confirm("Delete this worker VM? The thread stays, but the agent can't be resumed.")) return;
@@ -852,6 +877,7 @@ function openNewTask() {
   const last = localStorage.getItem("hub.repo") || "";
   sel.innerHTML = `<option value="">No repository</option>` + (state.config.repos || []).map((r) => `<option ${r === last ? "selected" : ""}>${esc(r)}</option>`).join("");
   fillModels();
+  resetMerge();
   $("#task-hint").textContent = `Runs the agent on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
   $("#new-task").showModal();
   if (!coarse) $("#task-prompt").focus();
@@ -875,25 +901,53 @@ function onModelChange() {
   $("#task-custom-label").hidden = v !== "custom";
   if (v === "custom") $("#task-custom-label").closest("details").open = true;
   $("#task-route").textContent = "";
-  if (v === "auto") scheduleRoute(0);
+  scheduleRoute(0);
 }
+// Auto-merge: on by default. The router (same call as the model pick)
+// suggests turning it off for tasks that ask for approval or are
+// high-stakes; once you touch the box, your choice sticks.
+// mergeFrom: "default" (the hub decides on submit), "router", or "you".
+let mergeFrom = "default";
+const MERGE_DEFAULT_HINT = "On: the worker merges its own PR once tests and the merge gate pass. Off: you approve the merge in the hub.";
+function resetMerge() {
+  mergeFrom = "default";
+  $("#task-automerge").checked = true;
+  $("#task-merge-hint").textContent = MERGE_DEFAULT_HINT;
+  onRepoChange();
+}
+function onRepoChange() { $("#task-merge-box").hidden = !$("#task-repo").value; scheduleRoute(0); }
+$("#task-repo").addEventListener("change", onRepoChange);
+$("#task-automerge").addEventListener("change", () => {
+  mergeFrom = "you";
+  $("#task-merge-hint").textContent = $("#task-automerge").checked
+    ? "On (your choice): the worker merges once checks pass."
+    : "Off (your choice): you approve the merge in the hub.";
+});
 let routeTimer = 0, routeSeq = 0;
 function scheduleRoute(delay = 800) {
   clearTimeout(routeTimer);
   const seq = ++routeSeq;
-  if ($("#task-model").value !== "auto") return;
+  if (!state.config.routing) return;
+  const auto = () => $("#task-model").value === "auto";
+  const wantMerge = () => mergeFrom !== "you" && $("#task-repo").value;
+  if (!auto() && !wantMerge()) return;
   const prompt = $("#task-prompt").value.trim();
-  if (prompt.length < 8) { $("#task-route").textContent = "Auto picks a model once you've described the task."; return; }
-  $("#task-route").textContent = "Choosing a model…";
+  if (prompt.length < 8) { if (auto()) $("#task-route").textContent = "Auto picks a model once you've described the task."; return; }
+  if (auto()) $("#task-route").textContent = "Choosing a model…";
   routeTimer = setTimeout(async () => {
     try {
       const d = await api("/api/route", { method: "POST", body: JSON.stringify({ prompt }) });
-      if (seq !== routeSeq || $("#task-model").value !== "auto") return;
-      $("#task-route").textContent = d.tier
+      if (seq !== routeSeq) return;
+      if (auto()) $("#task-route").textContent = d.tier
         ? `Auto → ${shortModel(d.model)} (${d.tier}, ${Math.round(d.confidence * 100)}% sure)`
         : `Auto → ${shortModel(d.model)} (default: ${d.reason || "no decision"})`;
+      if (mergeFrom !== "you") {
+        mergeFrom = "router";
+        $("#task-automerge").checked = !!d.auto_merge;
+        $("#task-merge-hint").textContent = `${d.auto_merge ? "On" : "Off"}: ${d.merge_reason}. Change it if you disagree.`;
+      }
     } catch (e) {
-      if (seq === routeSeq) $("#task-route").textContent = "Auto couldn't decide; the default model will be used.";
+      if (seq === routeSeq && auto()) $("#task-route").textContent = "Auto couldn't decide; the default model will be used.";
     }
   }, delay);
 }
@@ -908,6 +962,7 @@ $("#task-form").addEventListener("submit", async (ev) => {
     title: $("#task-title").value.trim(), model: $("#task-model").value,
   };
   if (body.model === "custom") body.model = $("#task-custom").value.trim();
+  if (body.repo && mergeFrom !== "default") body.auto_merge = $("#task-automerge").checked;
   if (!body.prompt) return;
   $("#task-submit").disabled = true;
   try {
@@ -915,6 +970,7 @@ $("#task-form").addEventListener("submit", async (ev) => {
     localStorage.setItem("hub.repo", body.repo);
     $("#task-form").reset();
     clearTimeout(routeTimer);
+    resetMerge();
     onModelChange();
     $("#new-task").close();
     location.hash = `#/t/${thread.id}`;

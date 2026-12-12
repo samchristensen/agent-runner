@@ -38,6 +38,10 @@ type Decision struct {
 	Confidence float64 `json:"confidence,omitempty"`
 	Decider    string  `json:"decider,omitempty"`
 	Reason     string  `json:"reason,omitempty"` // why the default was used
+	// Merge is the decision model's view on letting the worker merge its
+	// own PR: auto, ask, or "" (no confident answer). See merge.go.
+	Merge           string  `json:"merge,omitempty"`
+	MergeConfidence float64 `json:"merge_confidence,omitempty"`
 }
 
 const maxRoutePrompt = 4000
@@ -47,6 +51,13 @@ var routeTiers = []struct{ name, desc string }{
 	{"standard", "typical feature work or bug fix in a known area"},
 	{"heavy", "large refactor, ambiguous or deep debugging, architecture, migrations, security-sensitive work"},
 	{"ui", "front-end, layout, styling or design work, especially from screenshots"},
+}
+
+// mergeChoices is the second question in the same call: may the worker
+// merge its own PR? "ask" is for explicit requests and high-stakes work.
+var mergeChoices = map[string]string{
+	mergeAuto: "yes: routine work; tests and automated checks are enough",
+	mergeAsk:  "no: the task asks the human to review or approve before merging, or the change is high-stakes (security controls, credentials or secrets, deleting data, irreversible migrations, billing)",
 }
 
 var defaultRoutes = map[string]string{
@@ -165,15 +176,19 @@ func (r *Router) Route(ctx context.Context, prompt string) Decision {
 	}
 	var lastErr error
 	for _, m := range r.deciders {
-		tier, conf, err := r.ask(ctx, m, prompt)
+		a, err := r.ask(ctx, m, prompt)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if conf < r.minConf {
-			return Decision{Model: r.def, Tier: tier, Confidence: conf, Decider: m, Reason: "low confidence"}
+		d := Decision{Model: r.modelFor(a.tier), Tier: a.tier, Confidence: a.conf, Decider: m}
+		if a.conf < r.minConf {
+			d.Model, d.Reason = r.def, "low confidence"
 		}
-		return Decision{Model: r.modelFor(tier), Tier: tier, Confidence: conf, Decider: m}
+		if a.mergeConf >= r.minConf {
+			d.Merge, d.MergeConfidence = a.merge, a.mergeConf
+		}
+		return d
 	}
 	reason := "no decision models configured"
 	if lastErr != nil {
@@ -182,7 +197,13 @@ func (r *Router) Route(ctx context.Context, prompt string) Decision {
 	return Decision{Model: r.def, Reason: reason}
 }
 
-func (r *Router) ask(ctx context.Context, model, prompt string) (string, float64, error) {
+type answers struct {
+	tier, merge     string
+	conf, mergeConf float64
+}
+
+func (r *Router) ask(ctx context.Context, model, prompt string) (answers, error) {
+	var none answers
 	criteria := map[string]string{}
 	for _, t := range routeTiers {
 		criteria[t.name] = t.desc
@@ -190,26 +211,33 @@ func (r *Router) ask(ctx context.Context, model, prompt string) (string, float64
 	body, _ := json.Marshal(map[string]any{
 		"model": model,
 		"state": "Task given to a coding agent:\n\n" + prompt,
-		"questions": map[string]any{"tier": map[string]any{
-			"type":         "choice",
-			"instructions": "Which kind of model does this coding task need?",
-			"criteria":     criteria,
-		}},
+		"questions": map[string]any{
+			"tier": map[string]any{
+				"type":         "choice",
+				"instructions": "Which kind of model does this coding task need?",
+				"criteria":     criteria,
+			},
+			"merge": map[string]any{
+				"type":         "choice",
+				"instructions": "When the agent has finished and tests pass, may it merge its own pull request without a human looking first?",
+				"criteria":     mergeChoices,
+			},
+		},
 	})
 	req, err := http.NewRequestWithContext(ctx, "POST", r.url, bytes.NewReader(body))
 	if err != nil {
-		return "", 0, err
+		return none, err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.key)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := r.http.Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("%s: %w", model, redactURL(err))
+		return none, fmt.Errorf("%s: %w", model, redactURL(err))
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("%s: HTTP %d", model, resp.StatusCode)
+		return none, fmt.Errorf("%s: HTTP %d", model, resp.StatusCode)
 	}
 	var out struct {
 		Answers map[string]struct {
@@ -219,16 +247,21 @@ func (r *Router) ask(ctx context.Context, model, prompt string) (string, float64
 		} `json:"answers"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return "", 0, fmt.Errorf("%s: bad response", model)
+		return none, fmt.Errorf("%s: bad response", model)
 	}
 	a, ok := out.Answers["tier"]
 	if !ok || a.Type != "choice" {
-		return "", 0, fmt.Errorf("%s: no tier answer", model)
+		return none, fmt.Errorf("%s: no tier answer", model)
 	}
 	if _, known := r.routes[a.Choice]; !known {
-		return "", 0, fmt.Errorf("%s: unknown tier %q", model, a.Choice)
+		return none, fmt.Errorf("%s: unknown tier %q", model, a.Choice)
 	}
-	return a.Choice, a.Confidence, nil
+	got := answers{tier: a.Choice, conf: a.Confidence}
+	// A missing or odd merge answer just means no opinion.
+	if m, ok := out.Answers["merge"]; ok && m.Type == "choice" && (m.Choice == mergeAuto || m.Choice == mergeAsk) {
+		got.merge, got.mergeConf = m.Choice, m.Confidence
+	}
+	return got, nil
 }
 
 // redactURL drops the URL from a *url.Error so logs and responses never
@@ -250,13 +283,20 @@ func (l *Launcher) resolveModel(ctx context.Context, model, prompt string) (stri
 		}
 		return model, nil
 	}
+	d := l.decide(ctx, prompt)
+	return d.Model, d
+}
+
+// decide asks the router about a prompt (model tier and merge policy). It
+// never fails; with routing off it returns the default model.
+func (l *Launcher) decide(ctx context.Context, prompt string) *Decision {
 	if l.router == nil {
-		return l.defaultModel, &Decision{Model: l.defaultModel, Reason: "routing is off"}
+		return &Decision{Model: l.defaultModel, Reason: "routing is off"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	d := l.router.Route(ctx, prompt)
-	return d.Model, &d
+	return &d
 }
 
 // routeTask is POST /api/route {prompt}: what Auto would pick for this prompt.
@@ -276,5 +316,11 @@ func (s *Server) routeTask(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	writeJSON(w, http.StatusOK, l.router.Route(r.Context(), in.Prompt))
+	d := l.router.Route(r.Context(), in.Prompt)
+	merge, reason := decideMerge(nil, in.Prompt, &d)
+	writeJSON(w, http.StatusOK, struct {
+		Decision
+		AutoMerge   bool   `json:"auto_merge"`
+		MergeReason string `json:"merge_reason"`
+	}{d, merge == mergeAuto, reason})
 }

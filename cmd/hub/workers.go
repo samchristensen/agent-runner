@@ -34,6 +34,8 @@ type Launcher struct {
 	// A hub-named VM no live thread owns is deleted once it's this old.
 	orphanAfter time.Duration
 	vmCache     vmCache
+	// Paths a PR can't auto-merge (merge.go).
+	mergeProtected []string
 }
 
 func loadLauncher() (*Launcher, error) {
@@ -53,6 +55,8 @@ func loadLauncher() (*Launcher, error) {
 		gitName:      os.Getenv("HUB_GIT_NAME"),
 		gitEmail:     os.Getenv("HUB_GIT_EMAIL"),
 		vmPrefix:     env("HUB_VM_PREFIX", "hubw"),
+
+		mergeProtected: loadMergeProtected(),
 	}
 	if l.router, err = loadRouter(l.defaultModel); err != nil {
 		return nil, err
@@ -130,6 +134,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Title   string `json:"title"`
 		Model   string `json:"model"`
 		Harness string `json:"harness"` // only "opencode", the default
+		// AutoMerge: may the worker merge its own PR? nil lets the hub
+		// decide (your wording, then the decision model; default yes).
+		AutoMerge *bool `json:"auto_merge"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -153,21 +160,38 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		in.Title = firstLine(in.Prompt, 80)
 	}
 	var routed *Decision
-	in.Model, routed = l.resolveModel(r.Context(), in.Model, in.Prompt)
+	wasAuto := in.Model == "auto"
+	if wasAuto || (in.AutoMerge == nil && in.Repo != "") {
+		routed = l.decide(r.Context(), in.Prompt) // one call answers both
+	}
+	if wasAuto {
+		in.Model = routed.Model
+	} else {
+		in.Model, _ = l.resolveModel(r.Context(), in.Model, in.Prompt)
+	}
+	merge, mergeReason := decideMerge(in.AutoMerge, in.Prompt, routed)
 	suffix := make([]byte, 3)
 	rand.Read(suffix)
 	vm := fmt.Sprintf("%s-%s", l.vmPrefix, hex.EncodeToString(suffix))
-	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Harness: "opencode", Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
+	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Harness: "opencode", Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model,
+		Merge: merge, MergeReason: mergeReason})
 	if err != nil {
 		storeError(w, err)
 		return
 	}
 	s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
-	if routed != nil && routed.Tier != "" {
+	if wasAuto && routed.Tier != "" {
 		s.note(t.ID, "Auto-routed to %s (%s, %.0f%% sure, decided by %s).", in.Model, routed.Tier, routed.Confidence*100, routed.Decider)
 	}
-	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt)
-	writeJSON(w, http.StatusCreated, map[string]any{"thread": t, "routed": routed})
+	if in.Repo != "" {
+		if merge == mergeAuto {
+			s.note(t.ID, "🔓 Auto-merge on: %s. The worker merges its own PR once checks pass.", mergeReason)
+		} else {
+			s.note(t.ID, "🔒 Merge needs your approval: %s.", mergeReason)
+		}
+	}
+	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt+mergeInstructions(in.Repo, t.Branch, merge))
+	writeJSON(w, http.StatusCreated, map[string]any{"thread": t, "routed": routed, "merge": merge, "merge_reason": mergeReason})
 }
 
 // workerAction lets you pause, resume, or delete a thread's worker by hand.
@@ -295,6 +319,7 @@ func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
 	}
 	if repo != "" {
 		script += fmt.Sprintf("git clone -q https://github.int.exe.xyz/%s.git %s\n", repo, workdir)
+		script += fmt.Sprintf("git -C %s checkout -q -b %s\n", workdir, shq(taskBranch(tid)))
 	} else {
 		script += "mkdir -p " + workdir + "\n"
 	}

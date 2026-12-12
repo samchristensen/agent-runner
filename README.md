@@ -166,10 +166,9 @@ GitHub integration (attached to the VM). For each new commit it runs `go vet` an
 `/healthz` to answer `ok <version>`. A failure at any step puts the previous
 binary back, sends a push notification, and marks the commit failed, so the
 next attempt is the next merge. Workers on this repo don't push to `main`:
-they push a branch and open a PR, and the owner reviews and merges it (see
-[`AGENTS.md`](AGENTS.md)). That way the agents can improve the hub they run
-through, but only reviewed code reaches the VM that holds the exe.dev token.
-Branch protection on `main` (PR + owner approval, no bypass) enforces it.
+they open a PR and merge it themselves when the hub allows it (see
+"Auto-merge" below and [`AGENTS.md`](AGENTS.md)), so the agents improve the
+hub they run through without you reviewing every change.
 
 ```
 curl -s https://hub.int.exe.xyz/healthz                     # ok <deployed version>
@@ -294,7 +293,7 @@ What that tag carries:
 |---|---|---|
 | `litellm` | inference only | restricted LiteLLM key, $20/day (see "Worker bootstrap") |
 | `dotfiles` | **read-only** | chezmoi at bootstrap; workers can't push. Your dev VMs and the LiteLLM host write through `dotfiles-rw` |
-| `samchristensen-agent-runner`, `samchristensen-bigtuna-blog` | read-write | workers push branches and open PRs; branch protection on `main` (PR + owner approval, no bypass) keeps them off `main` |
+| `samchristensen-agent-runner`, `samchristensen-bigtuna-blog` | read-write | workers push their `hub/t<id>` branch, open a PR and merge it; the ruleset on `main` (required `test` + `merge-gate` checks, no bypass) decides what can merge (see "Auto-merge") |
 | `samchristensen-litellm-customizations` | none | not on the tag: it controls the LLM gateway. Attach it to one VM for a task that needs it (`ssh exe.dev int attach samchristensen-litellm-customizations vm:<name> --for 4h`) |
 | `llm`, `notify`, `reflection`, `hub` | all VMs (`auto:all`) | exe.dev defaults; `llm` (exe.dev credits) and `notify` (push to your phone) have no per-VM cap |
 
@@ -302,7 +301,8 @@ Every exe.dev GitHub integration (except ones made with `--act-as-user`)
 authenticates as the same exe.dev GitHub App, so GitHub can't tell a
 worker's push from one by your own VMs: only the exe.dev side
 (`--readonly`, which integrations a VM has) separates them, and branch
-protection is what keeps any of them off `main`.
+the `main` ruleset's required checks are what keep any of them from merging
+what the hub didn't allow.
 
 Any hub worker can still read every repo in `HUB_REPOS` it has an integration
 for, and write branches in agent-runner and bigtuna-blog. The hub VM itself
@@ -310,6 +310,57 @@ fetches through the read-only `samchristensen-agent-runner-ro`. Workers
 can't start other workers, and can't call the web-UI-only routes
 (`/api/vms`, `/api/config`, `/api/route`, `/api/events`, VM and worker
 actions): those answer 403 to any request from a VM.
+
+## Auto-merge
+
+Workers ship their own work: each task gets a branch (`hub/t<id>`), the
+worker opens a PR, turns on GitHub auto-merge, and GitHub merges once the
+required checks pass. You only step in when a task needs your approval.
+
+**Which tasks auto-merge.** The new-task dialog has an **Auto-merge**
+checkbox, on by default. While you type, the router's decision model (the
+same call that picks the model) can turn it off for a high-stakes task
+(security controls, credentials, deleting data, irreversible migrations,
+billing), and wording like "ask me before merging" always turns it off.
+Your click beats both. The thread header shows the policy and why, with
+**Allow auto-merge** / **Require my approval**.
+
+**How it's enforced.** Two required checks on `main`:
+
+- `test` (`.github/workflows/test.yml`): `go vet` + `go test` on the PR.
+- `merge-gate` (`.github/workflows/merge-gate.yml`): runs from `main` via
+  `pull_request_target` (a PR can't edit the gate it's judged by, and PR
+  code never runs there) and asks the hub, `POST /api/merge-check`. The hub
+  says yes when the branch belongs to a hub task that may auto-merge and
+  the PR touches no protected path (`.github/`, `deploy/autodeploy.sh`,
+  `cmd/hub/merge.go`; `HUB_MERGE_PROTECTED`), or when you approved that exact
+  commit. Forks and non-task branches never pass.
+
+The policy lives in the hub, not in a GitHub label: workers act on GitHub
+as you (the exe.dev integration opens PRs in your name), so they could
+change any label, but they can't change a task's policy in the hub (the
+merge-policy route answers 403 to every VM).
+
+**Approving.** When the gate stops a PR, the thread gets a note and you get a
+push notification. **Approve merge** in the thread header approves the commit
+the gate saw (a later push needs approving again), and the worker is told
+to re-run the gate (it toggles a `hub-recheck` label), and then GitHub merges.
+
+**Setup, per repo** (once; the exe.dev GitHub integration can't change repo
+settings):
+
+1. Copy `.github/workflows/merge-gate.yml` (and a `test` workflow that fits
+   the repo) to its `main`.
+2. Secret `HUB_GATE_TOKEN`: an exe.dev token for the hub VM
+   (`ssh exe.dev ssh-key generate-api-key --vm=sam-agent-hub --label=merge-gate --exp=365d`).
+   The gate fails closed when it expires. Renew it before then.
+3. Settings → General → **Allow auto-merge**.
+4. Settings → Rules → new branch ruleset for `main`: require status checks
+   `merge-gate` and `test` (source: GitHub Actions), require a pull request
+   (0 approvals), block force pushes and deletions, **no bypass list**.
+
+Until step 4 is done, nothing stops a worker that ignores its instructions
+from merging. It's the step that turns the policy into a rule.
 
 ## Roadmap
 

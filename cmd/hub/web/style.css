@@ -254,6 +254,11 @@ dialog#new-task::backdrop { background: rgba(10, 12, 18, .45); backdrop-filter: 
 .x { background: none; border: none; font-size: 18px; color: var(--muted); cursor: pointer; }
 #task-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text-2); }
 #task-form .hint { font-weight: 400; }
+#task-form .merge-opt { display: flex; flex-direction: column; gap: 4px; }
+#task-form label.check { flex-direction: row; align-items: center; gap: 8px; cursor: pointer; }
+#task-form label.check input { width: 18px; height: 18px; margin: 0; padding: 0; accent-color: var(--accent); }
+.merge-box { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--text-2); }
+.merge-box .why { color: var(--muted); }
 #task-form [hidden] { display: none; }
 #task-form select, #task-form input, #task-form textarea { font: inherit; font-size: 15px; font-weight: 400; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; outline: none; }
 #task-form textarea { resize: vertical; min-height: 140px; }
@@ -272,6 +277,7 @@ dialog#new-task::backdrop { background: rgba(10, 12, 18, .45); backdrop-filter: 
 .wstate.failed { color: var(--failed); background: color-mix(in srgb, var(--failed) 12%, transparent); }
 .wbtn { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 3px 10px; font-size: 12.5px; cursor: pointer; color: var(--text-2); }
 .wbtn:hover { border-color: var(--accent); color: var(--accent); }
+.wbtn.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .wbtn.danger:hover { border-color: var(--failed); color: var(--failed); }
 .wbtn:disabled { opacity: .5; cursor: default; }
 @media (max-width: 760px) {

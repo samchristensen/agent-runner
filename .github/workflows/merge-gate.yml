@@ -1,0 +1,74 @@
+# merge-gate: may this PR merge? The hub decides (cmd/hub/merge.go).
+#
+# Make it a required status check on main (source: GitHub Actions), with
+# no bypass. Workers open PRs and turn on auto-merge; GitHub merges once this
+# and the other required checks pass. The hub says yes for hub tasks that may
+# auto-merge (unless the PR touches a protected path such as .github/), and
+# for commits you approved in the hub.
+#
+# Security: pull_request_target runs this file as it is on main, so a PR
+# can't change the gate it's judged by, and it never checks out or runs PR
+# code. PR fields reach the script only through env, never through ${{ }}
+# inside `run`, so a branch name can't inject shell.
+#
+# Needs: secret HUB_GATE_TOKEN, an exe.dev token for the hub VM:
+#   ssh exe.dev ssh-key generate-api-key --vm=sam-agent-hub --label=merge-gate --exp=365d
+# Optional variable HUB_URL (default https://sam-agent-hub.exe.xyz).
+#
+# Workers re-run it after an approval by toggling the hub-recheck label.
+name: merge-gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_GATE_TOKEN: ${{ secrets.HUB_GATE_TOKEN }}
+          HUB_URL: ${{ vars.HUB_URL || 'https://sam-agent-hub.exe.xyz' }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HUB_GATE_TOKEN" ]; then
+            echo "::error::secret HUB_GATE_TOKEN isn't set; see the top of .github/workflows/merge-gate.yml"
+            exit 1
+          fi
+          gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > files.txt
+          jq -n --arg repo "$REPO" --arg head_repo "$HEAD_REPO" --arg branch "$BRANCH" --arg sha "$SHA" \
+            --argjson pr "$PR" --rawfile files files.txt \
+            '{repo: $repo, head_repo: $head_repo, branch: $branch, sha: $sha, pr: $pr,
+              files: ($files | split("\n") | map(select(length > 0)))}' > request.json
+          code=$(curl -sS --retry 3 --retry-all-errors --max-time 30 -o answer.json -w '%{http_code}' \
+            -X POST -H "X-Exedev-Authorization: Bearer $HUB_GATE_TOKEN" -H 'Content-Type: application/json' \
+            --data @request.json "$HUB_URL/api/merge-check") || code=000
+          if [ "$code" != 200 ]; then
+            echo "::error::the hub answered HTTP $code: $(head -c 300 answer.json 2>/dev/null)"
+            exit 1
+          fi
+          reason=$(jq -r '.reason' answer.json)
+          if jq -e '.allowed == true' answer.json > /dev/null; then
+            echo "✅ may merge: $reason"
+            echo "✅ **May merge:** $reason" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::not merging: $reason"
+            echo "🔒 **Not merging:** $reason" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

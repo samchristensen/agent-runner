@@ -59,12 +59,16 @@
       <select id="task-repo"></select>
     </label>
     <label>What should the agent do?
-      <textarea id="task-prompt" rows="7" placeholder="Describe the task like you would to a colleague: what to change, how you'll judge it, and whether to open a PR or push to main." required></textarea>
+      <textarea id="task-prompt" rows="7" placeholder="Describe the task like you would to a colleague: what to change and how you'll judge it. The worker opens a PR and merges it itself, unless you say you want to approve it." required></textarea>
     </label>
     <label>Model
       <select id="task-model"></select>
       <span class="hint" id="task-route" aria-live="polite"></span>
     </label>
+    <div class="merge-opt" id="task-merge-box">
+      <label class="check"><input type="checkbox" id="task-automerge" checked> Auto-merge the PR when checks pass</label>
+      <span class="hint" id="task-merge-hint" aria-live="polite"></span>
+    </div>
     <details><summary>Options</summary>
       <label>Title <input id="task-title" placeholder="Defaults to the first line"></label>
       <label id="task-custom-label" hidden>Custom model <input id="task-custom" placeholder="provider/model"></label>

@@ -128,6 +128,15 @@ var migrations = []string{
 	   last_ok_at INTEGER NOT NULL DEFAULT 0
 	 );
 	 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+	// 7: merge policy for hub tasks (see merge.go): the branch the hub gave
+	// the worker, whether its PR may auto-merge, and the commit the
+	// merge gate is waiting on / you approved.
+	`ALTER TABLE workers ADD COLUMN branch TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE workers ADD COLUMN merge TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE workers ADD COLUMN merge_reason TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE workers ADD COLUMN pending_sha TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE workers ADD COLUMN pending_pr INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE workers ADD COLUMN approved_sha TEXT NOT NULL DEFAULT '';`,
 }
 
 // Message kinds. Agents post the first set; you post the second.
@@ -162,6 +171,10 @@ type Thread struct {
 	WorkerVM         string          `json:"worker_vm"`                    // set when the hub launched this thread\'s VM
 	WorkerState      string          `json:"worker_state"`                 // creating | running | paused | deleted | failed
 	WorkerHarness    string          `json:"worker_harness"`               // opencode | pi, for hub-launched workers
+	Merge            string          `json:"merge"`                        // hub tasks: auto | ask | approved (merge.go)
+	MergeReason      string          `json:"merge_reason"`
+	MergePendingPR   int             `json:"merge_pending_pr"`  // PR the merge gate is waiting on you for
+	MergePendingSHA  string          `json:"merge_pending_sha"` // its head commit
 	LastMessage      string          `json:"last_message"`
 	Artifacts        []Artifact      `json:"artifacts"`
 
@@ -288,6 +301,8 @@ const threadCols = `
   COALESCE((SELECT q.id || char(31) || q.body || char(31) || q.data FROM messages q WHERE q.thread_id = t.id AND q.kind = 'ask'
      AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id) ORDER BY q.id LIMIT 1), ''),
   COALESCE(w.vm, ''), COALESCE(w.state, ''), COALESCE(w.harness, ''),
+  COALESCE(w.merge, ''), COALESCE(w.merge_reason, ''), COALESCE(w.pending_pr, 0),
+  CASE WHEN w.merge = 'approved' AND w.approved_sha = w.pending_sha THEN '' ELSE COALESCE(w.pending_sha, '') END,
   t.now_text, t.now_at, t.plan, t.progress
 FROM threads t JOIN agents a ON a.id = t.agent_id LEFT JOIN workers w ON w.thread_id = t.id`
 
@@ -297,6 +312,7 @@ func scanThread(row interface{ Scan(...any) error }) (Thread, error) {
 	err := row.Scan(&t.ID, &t.Agent, &t.AgentKind, &t.Host, &t.SourceVM, &t.Title, &t.Repo,
 		&t.Branch, &t.Cwd, &t.Status, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
 		&t.OpenQuestions, &t.LastMessage, &open, &t.WorkerVM, &t.WorkerState, &t.WorkerHarness,
+		&t.Merge, &t.MergeReason, &t.MergePendingPR, &t.MergePendingSHA,
 		&t.Now, &t.NowAt, &plan, &progress)
 	if parts := strings.SplitN(open, "\x1f", 3); len(parts) == 3 {
 		t.OpenQuestionID, _ = strconv.ParseInt(parts[0], 10, 64)
@@ -706,6 +722,9 @@ type TaskInput struct {
 	Title   string
 	Prompt  string
 	Model   string
+	Merge   string // auto | ask (merge.go)
+	// MergeReason says who or what decided Merge.
+	MergeReason string
 }
 
 type Worker struct {
@@ -718,6 +737,12 @@ type Worker struct {
 	ThreadStatus string
 	ThreadTitle  string
 	ActiveAt     int64 // the thread's last activity
+	Branch       string
+	Merge        string
+	MergeReason  string
+	PendingSHA   string
+	PendingPR    int
+	ApprovedSHA  string
 }
 
 // CreateTask creates a thread owned by a worker VM that doesn't exist yet,
@@ -749,8 +774,15 @@ func (s *Store) CreateTask(ctx context.Context, in TaskInput) (Thread, error) {
 	if _, err := tx.ExecContext(ctx, `UPDATE threads SET agent_cursor = ?, listener_cursor = ? WHERE id = ?`, mid, mid, tid); err != nil {
 		return Thread{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO workers (thread_id, vm, state, harness, repo, model, created_at, updated_at)
-		VALUES (?, ?, 'creating', ?, ?, ?, ?, ?)`, tid, in.VM, in.Harness, in.Repo, in.Model, ts, ts); err != nil {
+	branch := ""
+	if in.Repo != "" {
+		branch = taskBranch(tid)
+		if _, err := tx.ExecContext(ctx, `UPDATE threads SET branch = ? WHERE id = ?`, branch, tid); err != nil {
+			return Thread{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workers (thread_id, vm, state, harness, repo, model, branch, merge, merge_reason, created_at, updated_at)
+		VALUES (?, ?, 'creating', ?, ?, ?, ?, ?, ?, ?, ?)`, tid, in.VM, in.Harness, in.Repo, in.Model, branch, in.Merge, in.MergeReason, ts, ts); err != nil {
 		return Thread{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -766,7 +798,8 @@ func (s *Store) SetWorkerState(ctx context.Context, threadID int64, state, errMs
 
 func (s *Store) Workers(ctx context.Context, states ...string) ([]Worker, error) {
 	var args []any
-	q := `SELECT w.thread_id, w.vm, w.state, w.harness, w.repo, w.model, t.status, t.title, t.updated_at
+	q := `SELECT w.thread_id, w.vm, w.state, w.harness, w.repo, w.model, t.status, t.title, t.updated_at,
+	             w.branch, w.merge, w.merge_reason, w.pending_sha, w.pending_pr, w.approved_sha
 	      FROM workers w JOIN threads t ON t.id = w.thread_id`
 	if len(states) > 0 {
 		q += ` WHERE w.state IN (` + placeholders(states, &args) + `)`
@@ -779,7 +812,8 @@ func (s *Store) Workers(ctx context.Context, states ...string) ([]Worker, error)
 	var out []Worker
 	for rows.Next() {
 		var w Worker
-		if err := rows.Scan(&w.ThreadID, &w.VM, &w.State, &w.Harness, &w.Repo, &w.Model, &w.ThreadStatus, &w.ThreadTitle, &w.ActiveAt); err != nil {
+		if err := rows.Scan(&w.ThreadID, &w.VM, &w.State, &w.Harness, &w.Repo, &w.Model, &w.ThreadStatus, &w.ThreadTitle, &w.ActiveAt,
+			&w.Branch, &w.Merge, &w.MergeReason, &w.PendingSHA, &w.PendingPR, &w.ApprovedSHA); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
