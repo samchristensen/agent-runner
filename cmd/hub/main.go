@@ -20,18 +20,19 @@ var version = "dev"
 const usage = `hub — a message hub for you and your coding agents
 
 STARTING TASKS (the hub creates a worker VM per task)
-  hub run [--harness opencode|pi] [--repo owner/name] [--model M] [--title T] TASK...|-
+  hub run [--repo owner/name] [--model M] [--title T] TASK...|-
                                   start a task; the agent works on it in a fresh VM and
                                   reports in its own thread. Workers pause after a quiet
                                   spell, wake when you reply, and are deleted later.
 
 RUNNING AN AGENT (on a worker VM)
-  hub agent [--harness opencode|pi] [--model M] [--title T] PROMPT...|-
-                                  start the agent on a task in a new thread. While it works,
+  hub agent [--model M] [--title T] PROMPT...|-
+                                  start OpenCode on a task in a new thread. While it works,
                                   your messages reach it before its next step, and an
                                   interrupt or stop aborts the step. When its turn ends,
-                                  your next message resumes the same session.
-  hub agent --resume -t ID [--harness H] [--session S]
+                                  your next message resumes the same session. Safe to
+                                  restart: it resumes a turn that was cut off.
+  hub agent --resume -t ID [--session S]
                                   just listen on an existing thread
 
 AGENT COMMANDS (run inside your working directory)

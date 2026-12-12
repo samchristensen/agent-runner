@@ -14,59 +14,69 @@ import (
 	"time"
 )
 
-// `hub agent` runs a coding agent for a hub thread and keeps it reachable:
+// `hub agent` runs OpenCode for a hub thread and keeps it reachable:
 //
 //   - while the agent works, your messages are handed to it before its next
 //     model call (steering), and an interrupt or stop aborts its turn;
 //   - when its turn ends, it waits for your next message and resumes the
-//     same session with it.
+//     same session with it;
+//   - it survives crashes. The session lives in OpenCode's background
+//     service, so `hub agent` can restart at any time: it finds the agent
+//     still working and follows along, or finds the turn cut off (the
+//     service died) and has the agent pick up where it stopped. Your
+//     messages are acknowledged only once OpenCode has them, and prompts
+//     carry ids derived from your messages, so resending after a crash
+//     never delivers anything twice.
 //
-// Everything harness-specific lives behind the driver interface, one
-// implementation per harness (agent_opencode.go, agent_pi.go). The hub
-// itself never knows which harness runs.
+// On workers, systemd restarts both `hub agent` and the OpenCode service if
+// they die (see agentUnit).
 
-// driver runs one agent session.
+// driver is one agent session (agent_opencode.go). An interface so the
+// listener can be tested without OpenCode.
 type driver interface {
-	// Turn sends a prompt (with optional image files) and blocks until the
-	// agent has finished working on it.
-	Turn(ctx context.Context, prompt string, files []string) error
-	// Steer hands a message to the running turn; the agent sees it before
-	// its next model call. id makes retries idempotent where the harness
-	// supports it. errNotRunning if no turn is running.
+	// State reports whether the agent is working, idle, or was cut off.
+	State(ctx context.Context) (turnState, error)
+	// Send queues a prompt (with optional image files) and starts the
+	// agent; a prompt that arrives mid-turn is seen before its next model
+	// call. Idempotent by id.
+	Send(ctx context.Context, id, text string, files []string) error
+	// Steer hands a message to the running turn. Idempotent by id.
 	Steer(ctx context.Context, id, text string, files []string) error
-	// Interrupt aborts the running turn; Turn then returns.
-	// errNotRunning if no turn is running.
+	// Wait blocks until the agent is done: the failed turn's error,
+	// errCrashed if the turn was cut off.
+	Wait(ctx context.Context) error
+	// Interrupt aborts the running turn (errNotRunning if none); Wait then
+	// returns.
 	Interrupt(ctx context.Context) error
-	Close() error
 }
 
+var errNotRunning = errors.New("no turn is running")
+
+// Timings, variables for tests.
 var (
-	errNotRunning  = errors.New("no turn is running")
-	errUnsupported = errors.New("not supported by this harness")
+	// how long a turn that looks cut off at startup is given to start (its
+	// prompt may have just been sent)
+	unfinishedGrace = 10 * time.Second
+	// between attempts to reach OpenCode
+	retryEvery = 5 * time.Second
 )
 
 type driverOpts struct {
 	session string
 	model   string
 	title   string
-	resume  bool // the session already exists
 	log     io.Writer
 }
 
-// harness describes one supported agent. Only open-source harnesses are
-// supported: OpenCode and Pi.
-type harness struct {
-	bin       string
-	sessionID func(tid int64) string
-	open      func(o driverOpts) (driver, error)
-}
+func sessionID(tid int64) string { return fmt.Sprintf("ses_hubthread%d", tid) }
 
-var harnesses = map[string]harness{
-	"opencode": {bin: "opencode", sessionID: func(t int64) string { return fmt.Sprintf("ses_hubthread%d", t) }, open: openOpenCode},
-	"pi":       {bin: "pi", sessionID: func(t int64) string { return fmt.Sprintf("hubthread-%d", t) }, open: openPi},
-}
+// promptID is the OpenCode message id for a prompt that answers hub
+// messages up to mid.
+func promptID(tid, mid int64) string { return fmt.Sprintf("msg_hub%dm%d", tid, mid) }
 
-func harnessNames() string { return "opencode, pi" }
+func recoverID(tid int64) string {
+	return fmt.Sprintf("msg_hub%drecover%d", tid, time.Now().UnixMilli())
+}
 
 const agentPreamble = `You are working in hub thread #%d, which the human watches live (often from a phone).
 You are already joined to it: do NOT run "hub join". Use the hub skill throughout:
@@ -82,21 +92,21 @@ The task:
 
 `
 
-// hub agent [--harness opencode|pi] [--model M] [--agent NAME] [--title T] PROMPT...|-
+const recoverPrompt = `(hub agent) Your previous turn was cut off: the agent process stopped in the middle of it and has been restarted. Whatever was running at that moment (commands, servers, edits in progress) was killed. Check the state of what you were doing, then carry on with the task, keeping the human posted through the hub as before.`
+
+// hub agent [--model M] [--agent NAME] [--title T] PROMPT...|-
 // hub agent --resume [-t ID] [--session S]   just listen; resume when the human writes
 func (c *client) agent(o parsedArgs) error {
-	name := o.get("harness", "opencode")
-	h, ok := harnesses[name]
-	if !ok {
-		return fmt.Errorf("unknown harness %q (supported: %s)", name, harnessNames())
+	if h := o.get("harness", "opencode"); h != "opencode" {
+		return fmt.Errorf("unknown harness %q: hub agent runs OpenCode", h)
 	}
-	if _, err := exec.LookPath(h.bin); err != nil {
-		return fmt.Errorf("%s is not installed", h.bin)
+	if _, err := exec.LookPath("opencode"); err != nil {
+		return errors.New("opencode is not installed")
 	}
 	resume := o.bools["resume"]
 	prompt, err := text(o.args, !resume)
 	if err != nil {
-		return fmt.Errorf("usage: hub agent [--harness %s] [--model M] [--title T] PROMPT...  (or --resume)", strings.ReplaceAll(harnessNames(), ", ", "|"))
+		return errors.New("usage: hub agent [--model M] [--title T] PROMPT...  (or --resume)")
 	}
 	model := o.get("model", "")
 	title := o.get("title", firstLine(prompt, 80))
@@ -110,7 +120,7 @@ func (c *client) agent(o parsedArgs) error {
 		}
 		host, _ := os.Hostname()
 		jo := o
-		jo.vals = map[string]string{"agent": o.get("agent", name+"@"+host), "kind": name, "title": title}
+		jo.vals = map[string]string{"agent": o.get("agent", "opencode@"+host), "kind": "opencode", "title": title}
 		jo.bools = map[string]bool{"new": true}
 		jo.args = nil
 		if err := c.join(jo); err != nil {
@@ -121,24 +131,36 @@ func (c *client) agent(o parsedArgs) error {
 		}
 	}
 	os.Setenv("HUB_THREAD", strconv.FormatInt(tid, 10))
-	session := o.get("session", h.sessionID(tid))
-	logf("thread %d, %s session %s", tid, name, session)
-
-	d, err := h.open(driverOpts{session: session, model: model, title: title, resume: resume, log: os.Stdout})
-	if err != nil {
-		return fmt.Errorf("starting %s: %w", name, err)
-	}
-	defer d.Close()
+	session := o.get("session", sessionID(tid))
+	logf("thread %d, opencode session %s", tid, session)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	a := &agentRun{c: c, tid: tid, d: d}
-
-	if !resume {
-		a.turn(ctx, fmt.Sprintf(agentPreamble, tid)+prompt, nil)
+	d, err := openOpenCode(ctx, driverOpts{session: session, model: model, title: title, log: os.Stdout})
+	if err != nil {
+		return fmt.Errorf("starting opencode: %w", err)
 	}
+	a := &agentRun{c: c, tid: tid, d: d}
+	if resume {
+		prompt = ""
+	}
+	a.run(ctx, prompt)
+	logf("stopped")
+	return nil
+}
+
+type agentRun struct {
+	c   *client
+	tid int64
+	d   driver
+}
+
+// run picks the session up where it is (starting the task if it's new),
+// then serves the thread until ctx ends.
+func (a *agentRun) run(ctx context.Context, task string) {
+	a.recover(ctx, task)
 	for ctx.Err() == nil {
-		msgs, err := c.waitForHuman(ctx, tid)
+		msgs, err := a.c.waitForHuman(ctx, a.tid)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -156,25 +178,57 @@ func (c *client) agent(o parsedArgs) error {
 			}
 		}
 		if len(work) == 0 {
-			c.ack(tid, last)
-			c.setStatus(tid, "idle", "Nothing was running. Reply here to continue.")
+			a.c.ack(a.tid, last)
+			a.c.setStatus(a.tid, "idle", "Nothing was running. Reply here to continue.")
 			continue
 		}
-		c.setStatus(tid, "running", "")
-		// Acknowledge before the turn: if this listener dies mid-turn, a new
-		// one shouldn't replay the same messages.
-		c.ack(tid, last)
+		a.c.setStatus(a.tid, "running", "")
 		p, files := a.humanPrompt(ctx, work, false)
-		a.turn(ctx, p, files)
+		a.turn(ctx, promptID(a.tid, last), p, files, last)
 	}
-	logf("stopped")
-	return nil
 }
 
-type agentRun struct {
-	c   *client
-	tid int64
-	d   driver
+// recover looks at the session when the listener starts: a new one gets
+// the task; one the agent is still working in (only the listener died) is
+// followed; one whose turn was cut off is resumed.
+func (a *agentRun) recover(ctx context.Context, task string) {
+	ts, err := a.settledState(ctx)
+	if err != nil {
+		return
+	}
+	switch ts.state {
+	case stateNew:
+		if task != "" {
+			a.turn(ctx, fmt.Sprintf("msg_hub%dtask", a.tid), fmt.Sprintf(agentPreamble, a.tid)+task, nil, 0)
+		}
+	case stateRunning:
+		logf("the agent is already working (this listener restarted): following its turn")
+		a.c.setStatus(a.tid, "running", "")
+		a.turn(ctx, "", "", nil, 0)
+	case stateUnfinished:
+		logf("the session's last turn was cut off: resuming it")
+		a.warn("the agent was cut off mid-turn (it crashed or was restarted); it's picking up where it left off.")
+		a.c.setStatus(a.tid, "running", "")
+		a.turn(ctx, recoverID(a.tid), recoverPrompt, nil, 0)
+	}
+}
+
+// settledState waits until OpenCode answers. A turn that looks cut off is
+// given a few seconds to start: its prompt may just have been sent.
+func (a *agentRun) settledState(ctx context.Context) (turnState, error) {
+	grace := time.Now().Add(unfinishedGrace)
+	for attempt := 0; ; attempt++ {
+		ts, err := a.d.State(ctx)
+		if err == nil && (ts.state != stateUnfinished || time.Now().After(grace)) {
+			return ts, nil
+		}
+		if err != nil && attempt%30 == 0 {
+			logf("checking the session: %v (retrying)", err)
+		}
+		if !sleep(ctx, min(2*time.Second, retryEvery)) {
+			return ts, ctx.Err()
+		}
+	}
 }
 
 type watchResult struct {
@@ -183,41 +237,90 @@ type watchResult struct {
 	msgs []map[string]any
 }
 
-// turn runs prompts until the agent's work is done: one turn, plus another
-// for each interrupt (which carries your new instructions). Your messages
-// meanwhile are steered into the running turn.
-func (a *agentRun) turn(ctx context.Context, prompt string, files []string) {
-	for prompt != "" && ctx.Err() == nil {
+// turn sends a prompt (id "" follows the turn already running) and sees the
+// agent's work through: your messages meanwhile are steered in, an interrupt
+// aborts the turn and sends your new instructions, and a turn the service
+// lost is resumed. The prompt answers hub messages up to ack, which are
+// acknowledged once OpenCode has it.
+func (a *agentRun) turn(ctx context.Context, id, prompt string, files []string, ack int64) {
+	crashes := 0
+	for ctx.Err() == nil {
+		if id != "" {
+			logf("turn: %s", firstLine(prompt, 70))
+			if !a.send(ctx, id, prompt, files) {
+				return
+			}
+			if ack > 0 {
+				a.c.ack(a.tid, ack)
+			}
+		}
+		id, prompt, files, ack = "", "", nil, 0
+
 		wctx, stopWatch := context.WithCancel(ctx)
 		result := make(chan watchResult, 1)
 		go func() { result <- a.watch(wctx) }()
-		logf("turn: %s", firstLine(prompt, 70))
-		err := a.d.Turn(ctx, prompt, files)
+		err := a.d.Wait(ctx)
 		stopWatch()
 		wr := <-result
-		prompt, files = "", nil
 		if ctx.Err() != nil {
 			return
 		}
 		switch wr.kind {
 		case "interrupt":
-			a.c.ack(a.tid, wr.upto)
 			prompt, files = a.humanPrompt(ctx, wr.msgs, true)
+			id, ack = promptID(a.tid, wr.upto), wr.upto
 			continue
 		case "stop":
 			a.c.ack(a.tid, wr.upto)
 			a.c.setStatus(a.tid, "idle", "Stopped by you. Reply here to continue.")
 			return
 		}
+		if errors.Is(err, errCrashed) {
+			if crashes++; crashes > 3 {
+				a.warn("the agent's turn keeps getting cut off, so I've stopped resuming it. Reply here to try again.")
+				a.c.setStatus(a.tid, "idle", "The agent kept crashing. Reply here to try again.")
+				return
+			}
+			logf("the turn was cut off: resuming it")
+			a.warn("the agent was cut off mid-turn (its OpenCode service restarted); it's picking up where it left off.")
+			id, prompt = recoverID(a.tid), recoverPrompt
+			continue
+		}
+		// A message steered in just as the turn ended starts another one.
+		if ts, e := a.d.State(ctx); e == nil && ts.state == stateRunning {
+			continue
+		}
 		// Messages the agent already read during its turn (hub command
 		// output) don't need to be sent again.
 		a.c.ack(a.tid, 0)
 		note := "Turn ended. Reply here to continue."
 		if err != nil {
-			note = fmt.Sprintf("The agent exited with an error (%v). Reply here to retry or continue.", err)
+			note = fmt.Sprintf("The agent stopped with an error (%v). Reply here to retry or continue.", err)
 		}
 		if a.c.threadStatus(a.tid) == "running" {
 			a.c.setStatus(a.tid, "idle", note)
+		}
+		return
+	}
+}
+
+// send delivers a prompt, retrying while OpenCode is unreachable (its
+// service restarts on its own).
+func (a *agentRun) send(ctx context.Context, id, prompt string, files []string) bool {
+	for attempt := 1; ; attempt++ {
+		err := a.d.Send(ctx, id, prompt, files)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		logf("sending the prompt: %v (retrying)", err)
+		if attempt == 6 {
+			a.warn(fmt.Sprintf("can't reach OpenCode (%v); still trying.", err))
+		}
+		if !sleep(ctx, retryEvery) {
+			return false
 		}
 	}
 }
@@ -257,13 +360,13 @@ func (a *agentRun) watch(ctx context.Context) watchResult {
 					continue
 				}
 				text, files := a.steerText(ctx, m)
-				err := a.d.Steer(ctx, fmt.Sprintf("hub%dm%d", a.tid, mid), text, files)
+				err := a.d.Steer(ctx, promptID(a.tid, mid), text, files)
 				switch {
 				case err == nil:
 					logf("steered message #%d into the turn", mid)
 					a.c.ack(a.tid, mid)
 					continue
-				case errors.Is(err, errNotRunning) || ctx.Err() != nil:
+				case ctx.Err() != nil:
 					return watchResult{} // the turn is ending; the listener takes it from here
 				default:
 					// Can't steer: leave messages for the end of the turn
@@ -401,9 +504,12 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[hub agent %s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 }
 
-func sleep(ctx context.Context, d time.Duration) {
+// sleep waits for d; false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
 	select {
 	case <-ctx.Done():
+		return false
 	case <-time.After(d):
+		return true
 	}
 }

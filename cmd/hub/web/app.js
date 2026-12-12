@@ -98,7 +98,7 @@ const pill = (s) => `<span class="pill st-${s}"><span class="dot st-${s}"></span
 const chips = (arts) => arts.length ? `<div class="chips">${arts.map((a) =>
   `<a class="chip ${a.kind}" href="${esc(a.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${a.kind === "pr" ? "⇄ PR" + (prNumber(a.url) ? " #" + prNumber(a.url) : "") : "↗"} ${esc(a.label || (a.kind === "pr" ? "" : a.url.replace(/^https?:\/\//, "")))}</a>`).join("")}</div>` : "";
 const agentShort = (a) => esc(a.split("@")[0]);
-const HARNESS = { opencode: "OpenCode", pi: "Pi" };
+const HARNESS = { opencode: "OpenCode", pi: "Pi" }; // Pi: older threads
 const isImage = (a) => /^image\/(png|jpeg|gif|webp)$/.test(a.content_type);
 const size = (n) => n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
 const attURL = (a) => `/api/attachments/${a.id}`;
@@ -662,8 +662,6 @@ function openNewTask() {
   const last = localStorage.getItem("hub.repo") || "";
   sel.innerHTML = `<option value="">No repository</option>` + (state.config.repos || []).map((r) => `<option ${r === last ? "selected" : ""}>${esc(r)}</option>`).join("");
   $("#task-model").placeholder = state.config.default_model ? `Default: ${state.config.default_model}` : "Default";
-  const lastH = localStorage.getItem("hub.harness") || state.config.default_harness || "opencode";
-  $("#task-harness").innerHTML = (state.config.harnesses || ["opencode"]).map((h) => `<option value="${h}" ${h === lastH ? "selected" : ""}>${HARNESS[h] || h}</option>`).join("");
   $("#task-hint").textContent = `Runs the agent on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
   $("#new-task").showModal();
   if (!coarse) $("#task-prompt").focus();
@@ -674,14 +672,13 @@ $("#task-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {
     repo: $("#task-repo").value, prompt: $("#task-prompt").value.trim(),
-    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(), harness: $("#task-harness").value,
+    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(),
   };
   if (!body.prompt) return;
   $("#task-submit").disabled = true;
   try {
     const { thread } = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     localStorage.setItem("hub.repo", body.repo);
-    localStorage.setItem("hub.harness", body.harness);
     $("#task-form").reset();
     $("#new-task").close();
     location.hash = `#/t/${thread.id}`;

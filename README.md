@@ -1,6 +1,6 @@
 # agent-runner
 
-Tools for running coding agents (OpenCode, Pi, Claude Code, Codex, …) and
+Tools for running coding agents (OpenCode, Claude Code, Codex, …) and
 keeping track of them. The first piece is **hub**: a private message hub for
 you and your agents.
 
@@ -31,8 +31,8 @@ See [`skill/hub/SKILL.md`](skill/hub/SKILL.md) for the agent-facing guide
 
 | Path | When it reaches the agent |
 |---|---|
-| The task (first prompt) | `hub run` / **+ New task** → `hub agent` starts the harness with it |
-| **Send** while it works | Before its next model call (`hub agent` steers it in through the harness: OpenCode's session API, Pi's RPC `steer`). Also printed by any `hub` command the agent runs. |
+| The task (first prompt) | `hub run` / **+ New task** → `hub agent` starts OpenCode with it |
+| **Send** while it works | Before its next model call (`hub agent` steers it in through OpenCode's session API). Also printed by any `hub` command the agent runs. |
 | **⚡ Interrupt** (Send with the ⚡ button) | Now: the current step is aborted and a new turn starts with your message |
 | **⏹ Stop** (⚡ button with no text) | Now: the turn is aborted; the thread waits for your next message |
 | **Send** after its turn ended | `hub agent` resumes the same session with it (VM woken first if paused) |
@@ -40,24 +40,43 @@ See [`skill/hub/SKILL.md`](skill/hub/SKILL.md) for the agent-facing guide
 | Images / files you attach | Images go to the model directly; other files as `hub get ID` instructions |
 
 Steering, interrupts, and resuming need `hub agent` (the listener) to be
-running the harness; an agent that only uses the CLI still sees your
+running OpenCode; an agent that only uses the CLI still sees your
 messages, interrupts included, in its `hub` command output.
 
-### Harnesses
+### How `hub agent` drives OpenCode
 
-`hub agent` drives open-source agents only, through one interface (turn,
-steer, interrupt) with an implementation per harness:
+The agent is OpenCode. Its background service owns the session
+(`ses_hubthread<ID>`) and runs the agent; `hub agent` drives it over the
+service's HTTP API, with no `opencode run` client in between:
 
-| | OpenCode | Pi |
-|---|---|---|
-| Turn | `opencode run --auto --session ses_hubthread<ID>` | `pi --mode rpc --session-id hubthread-<ID>`, `prompt` |
-| Steer | `POST /api/session/{id}/prompt` `delivery: steer` | RPC `steer` |
-| Interrupt / stop | `POST /api/session/{id}/interrupt` | RPC `abort` |
-| Images you send | `--file` / prompt `files` | `images` |
+| | API |
+|---|---|
+| Session | `POST /api/session {id, title, location, model}`, idempotent by id |
+| Turn | `POST /api/session/{id}/prompt {id, text, files}`, idempotent by id; then poll `/api/session/active` until it's idle |
+| Steer | the same prompt while the agent runs: delivered before its next model call |
+| Interrupt / stop | `POST /api/session/{id}/interrupt?resume=false` |
+| Permission prompts | approved (workers are disposable); OpenCode question forms are declined with a pointer to `hub ask` |
 
-Pick one per task (`hub run --harness pi`, or in the New task dialog).
-`HUB_DEFAULT_HARNESS` sets the default. Something a harness can't do fails
-with an error naming the harness.
+**Crash recovery.** Either process can die without losing work:
+
+- *`hub agent` dies*: systemd restarts it (`hub-agent` unit,
+  `Restart=on-failure`). It finds the agent still working and follows the
+  turn, or the turn already over and waits for you.
+- *OpenCode's service dies* mid-turn: systemd restarts it (`hub-opencode`
+  unit, `Restart=always`). OpenCode keeps the conversation on disk but
+  doesn't resume a turn it died in: the session is left with no "idle"
+  marker after its last message and nothing running. `hub agent` notices
+  (the service's pid changed, or the turn has stalled), posts a warning in
+  the thread, and sends a prompt asking the agent to check the state of
+  what it was doing and carry on. OpenCode marks the cut-off step
+  "interrupted". After three cut-offs in one turn it stops retrying.
+- *Messages are never lost or doubled*: your messages are acknowledged
+  only after OpenCode has the prompt built from them, and every prompt's
+  id is derived from your message ids, so a restarted listener that
+  resends one gets the original back instead of a duplicate.
+
+A whole VM crash is out of scope: the session is on its disk, so a
+restarted VM resumes the same way, but a deleted one is gone.
 
 ### Files and the object store
 
@@ -162,9 +181,8 @@ turns a fresh VM into a worker set up like your own machine:
    and records the hub's address in `~/.config/hub/url`
 2. applies your `dotfiles` with chezmoi through the GitHub integration:
    OpenCode config, profiles, skills, AGENTS.md
-3. installs Pi if it's missing, and the hub skill for OpenCode, Pi and others
-4. points OpenCode, Pi (`~/.pi/agent/models.json` from the dotfiles), and the
-   litellm-media tools at your LiteLLM gateway through the `litellm` exe.dev
+3. installs the hub skill for OpenCode and others
+4. points OpenCode and the litellm-media tools at your LiteLLM gateway through the `litellm` exe.dev
    integration, since workers aren't on your tailnet, and makes
    `litellm/claude-sonnet-5-5` OpenCode's default model (`WORKER_MODEL` to
    change it)
@@ -179,8 +197,7 @@ printf '#!/bin/bash\ncurl -fsSL --retry 10 --retry-all-errors https://hub.int.ex
 The VM exists in about a second and the bootstrap finishes about 20 seconds
 later. Its log is `~/hub-bootstrap.log`; `~/.hub-bootstrap-ok` marks success.
 
-**OpenCode is the default worker agent** (Pi with `--harness pi`), and
-workers use your LiteLLM models.
+**Workers run OpenCode**, with your LiteLLM models.
 
 How workers reach LiteLLM without holding a key:
 
@@ -206,7 +223,7 @@ hub run --repo samchristensen/bigtuna-blog "Add tags under each post; push to ma
 ```
 
 The hub creates a fresh VM for it, the worker bootstrap sets it up, the repo
-is cloned to `~/work`, and `hub agent` runs the agent (OpenCode or Pi) on the
+is cloned to `~/work`, and `hub agent` runs OpenCode on the
 task. The thread exists from the moment you submit, owned by the new VM.
 
 **Talking to it.** While the agent works, your messages are steered into its
@@ -250,7 +267,7 @@ can't start other workers.
 4. ~~Task dispatch: a worker VM per task, conversation via `hub agent`, pause/wake/delete~~
 5. ~~Self-deploy: the hub updates itself when `main` changes~~
 6. ~~Live state, rich messages, attachments in an object store, steer/interrupt/stop, Pi~~
-7. Harness dialogs (OpenCode permission prompts, Pi extension dialogs) as hub
-   questions instead of auto-approve/cancel
+7. OpenCode dialogs (permission prompts, question forms) as hub questions
+   instead of auto-approve/decline
 8. Retention: a sweeper for expired attachments (`expires_at`,
    `HUB_BLOB_RETENTION`), or bucket lifecycle rules

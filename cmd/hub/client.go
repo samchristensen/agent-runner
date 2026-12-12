@@ -144,10 +144,10 @@ func runClient(cmd string, args []string) error {
 	case "run":
 		prompt, err := text(o.args, true)
 		if err != nil {
-			return errors.New("usage: hub run [--harness opencode|pi] [--repo owner/name] [--model M] [--title T] TASK...|-")
+			return errors.New("usage: hub run [--repo owner/name] [--model M] [--title T] TASK...|-")
 		}
 		out, err := c.do("POST", "/api/tasks", map[string]string{"repo": o.get("repo", ""), "prompt": prompt, "title": o.get("title", ""),
-			"model": o.get("model", ""), "harness": o.get("harness", "")}, 60*time.Second)
+			"model": o.get("model", "")}, 60*time.Second)
 		if err != nil {
 			return err
 		}

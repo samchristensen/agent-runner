@@ -22,13 +22,11 @@ type Launcher struct {
 	repos        map[string]string // "owner/repo" -> GitHub integration name
 	hubURL       string            // the hub as seen from workers
 	defaultModel string
-	// The agent a task runs unless it picks one: opencode or pi.
-	defaultHarness string
-	gitName        string
-	gitEmail       string
-	vmPrefix       string
-	pauseAfter     time.Duration
-	deleteAfter    time.Duration
+	gitName      string
+	gitEmail     string
+	vmPrefix     string
+	pauseAfter   time.Duration
+	deleteAfter  time.Duration
 	// A worker whose thread still says "running" but has gone this long
 	// without any update is treated as stuck and paused anyway.
 	staleAfter time.Duration
@@ -47,23 +45,19 @@ func loadLauncher() (*Launcher, error) {
 		return nil, fmt.Errorf("HUB_EXE_TOKEN_FILE: %w", err)
 	}
 	l := &Launcher{
-		exe:            newExeClient(strings.TrimSpace(string(b))),
-		repos:          map[string]string{},
-		hubURL:         env("HUB_WORKER_HUB_URL", "https://hub.int.exe.xyz"),
-		defaultModel:   os.Getenv("HUB_DEFAULT_MODEL"),
-		defaultHarness: env("HUB_DEFAULT_HARNESS", "opencode"),
-		gitName:        os.Getenv("HUB_GIT_NAME"),
-		gitEmail:       os.Getenv("HUB_GIT_EMAIL"),
-		vmPrefix:       env("HUB_VM_PREFIX", "hubw"),
+		exe:          newExeClient(strings.TrimSpace(string(b))),
+		repos:        map[string]string{},
+		hubURL:       env("HUB_WORKER_HUB_URL", "https://hub.int.exe.xyz"),
+		defaultModel: os.Getenv("HUB_DEFAULT_MODEL"),
+		gitName:      os.Getenv("HUB_GIT_NAME"),
+		gitEmail:     os.Getenv("HUB_GIT_EMAIL"),
+		vmPrefix:     env("HUB_VM_PREFIX", "hubw"),
 	}
 	// HUB_REPOS="owner/repo=integration,owner/other=integration2"
 	for _, pair := range strings.Split(os.Getenv("HUB_REPOS"), ",") {
 		if repo, integ, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
 			l.repos[repo] = integ
 		}
-	}
-	if _, ok := harnesses[l.defaultHarness]; !ok {
-		return nil, fmt.Errorf("HUB_DEFAULT_HARNESS: unknown harness %q (supported: %s)", l.defaultHarness, harnessNames())
 	}
 	if l.pauseAfter, err = time.ParseDuration(env("HUB_PAUSE_AFTER", "10m")); err != nil {
 		return nil, fmt.Errorf("HUB_PAUSE_AFTER: %w", err)
@@ -98,8 +92,6 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		cfg["max_upload"] = s.blobs.maxUpload
 	}
 	if l := s.launcher; l != nil {
-		cfg["harnesses"] = []string{"opencode", "pi"}
-		cfg["default_harness"] = l.defaultHarness
 		cfg["repos"] = l.repoList()
 		cfg["default_model"] = l.defaultModel
 		cfg["pause_after"] = l.pauseAfter.String()
@@ -126,16 +118,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Prompt  string `json:"prompt"`
 		Title   string `json:"title"`
 		Model   string `json:"model"`
-		Harness string `json:"harness"`
+		Harness string `json:"harness"` // only "opencode", the default
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if in.Harness == "" {
-		in.Harness = l.defaultHarness
-	}
-	if _, ok := harnesses[in.Harness]; !ok {
-		httpError(w, http.StatusBadRequest, fmt.Sprintf("unknown harness %q (supported: %s)", in.Harness, harnessNames()))
+	if in.Harness != "" && in.Harness != "opencode" {
+		httpError(w, http.StatusBadRequest, fmt.Sprintf("unknown harness %q: workers run OpenCode", in.Harness))
 		return
 	}
 	in.Prompt = strings.TrimSpace(in.Prompt)
@@ -158,13 +147,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	suffix := make([]byte, 3)
 	rand.Read(suffix)
 	vm := fmt.Sprintf("%s-%s", l.vmPrefix, hex.EncodeToString(suffix))
-	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Harness: in.Harness, Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
+	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Harness: "opencode", Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
 	if err != nil {
 		storeError(w, err)
 		return
 	}
 	s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
-	go s.launch(t.ID, vm, in.Harness, in.Repo, in.Model, in.Title, in.Prompt)
+	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt)
 	writeJSON(w, http.StatusCreated, map[string]any{"thread": t})
 }
 
@@ -239,7 +228,7 @@ curl -fsSL --retry 10 --retry-all-errors %s/bootstrap.sh -o /tmp/hub-bootstrap.s
 
 // launch creates the VM, waits for the bootstrap, clones the repo, and
 // starts `hub agent` on it. Failures land in the thread.
-func (s *Server) launch(tid int64, vm, harness, repo, model, title, prompt string) {
+func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
 	l := s.launcher
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -297,7 +286,7 @@ func (s *Server) launch(tid int64, vm, harness, repo, model, title, prompt strin
 		script += "mkdir -p " + workdir + "\n"
 	}
 	script += fmt.Sprintf("echo %s | base64 -d > ~/task.md\n", base64.StdEncoding.EncodeToString([]byte(prompt)))
-	script += l.agentUnit(tid, harness, model, title, false)
+	script += l.agentUnit(tid, model, title, false, false)
 	out, code, err := l.exe.ssh(ctx, vm, script)
 	if err != nil || code != 0 {
 		if err == nil {
@@ -311,15 +300,26 @@ func (s *Server) launch(tid int64, vm, harness, repo, model, title, prompt strin
 	if m == "" {
 		m = "its default model"
 	}
-	s.note(tid, "%s started on %s with %s.", map[string]string{"opencode": "OpenCode", "pi": "Pi"}[harness], vm, m)
+	s.note(tid, "OpenCode started on %s with %s.", vm, m)
 }
 
-// agentUnit returns a script that (re)starts `hub agent` for a thread as a
-// transient systemd unit: it survives the SSH session, logs to ~/agent.log,
-// and is easy to inspect (systemctl status hub-agent). With resume, it only
-// listens: the next message from you resumes the saved agent session.
-func (l *Launcher) agentUnit(tid int64, harness, model, title string, resume bool) string {
-	args := []string{"/home/exedev/.local/bin/hub", "agent", "-t", fmt.Sprint(tid), "--harness", harness}
+// agentUnit returns a script that (re)starts the agent on a worker as two
+// transient systemd units, both surviving the SSH session and easy to
+// inspect (systemctl status hub-agent hub-opencode):
+//
+//   - hub-opencode: OpenCode's background service, which owns the session
+//     and runs the agent (log: ~/opencode.log). systemd restarts it if it
+//     dies; `hub agent` then resumes the turn it was in.
+//   - hub-agent: `hub agent`, the listener between the thread and OpenCode
+//     (log: ~/agent.log). Restarted if it crashes; it picks the session up
+//     where it is, so restarting it never loses or repeats anything.
+//
+// With resume, `hub agent` doesn't start the task, only listens (and
+// resumes a cut-off turn). freshService restarts the OpenCode service too,
+// for a VM restored from its RAM snapshot, where running processes' timers
+// can be stuck.
+func (l *Launcher) agentUnit(tid int64, model, title string, resume, freshService bool) string {
+	args := []string{"/home/exedev/.local/bin/hub", "agent", "-t", fmt.Sprint(tid)}
 	if model != "" {
 		args = append(args, "--model", shq(model))
 	}
@@ -330,17 +330,29 @@ func (l *Launcher) agentUnit(tid int64, harness, model, title string, resume boo
 		args = append(args, "--title", shq(title), "-")
 		stdin = "-p StandardInput=file:$HOME/task.md "
 	}
+	stopService := ""
+	if freshService {
+		stopService = "sudo systemctl stop hub-opencode 2>/dev/null || true\n"
+	}
 	return fmt.Sprintf(`curl -fsSL %[1]s/dl/hub -o $HOME/.local/bin/hub.new && chmod +x $HOME/.local/bin/hub.new && mv $HOME/.local/bin/hub.new $HOME/.local/bin/hub
+OC=$(PATH=$HOME/.local/bin:$HOME/.opencode/bin:$PATH command -v opencode) || { echo "opencode is not installed"; exit 1; }
+ENV="--uid=exedev --working-directory=$HOME/work --setenv=HOME=$HOME --setenv=PATH=$HOME/.local/bin:$(dirname $OC):/usr/local/bin:/usr/bin:/bin --setenv=HUB_URL=%[1]s --setenv=HUB_THREAD=%[2]d --setenv=LITELLM_API_KEY=injected-by-exe"
 sudo systemctl kill -s SIGKILL hub-agent 2>/dev/null || true
 sudo systemctl stop hub-agent 2>/dev/null || true
 sudo systemctl reset-failed hub-agent 2>/dev/null || true
-sudo systemd-run --unit=hub-agent --uid=exedev --working-directory=$HOME/work \
-  --setenv=HOME=$HOME --setenv=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv=HUB_URL=%[1]s \
-  --setenv=LITELLM_API_KEY=injected-by-exe \
-  %[2]s-p StandardOutput=append:$HOME/agent.log -p StandardError=append:$HOME/agent.log \
-  %[3]s
+%[3]sif ! systemctl is-active --quiet hub-opencode; then
+  $OC service stop >/dev/null 2>&1 || true
+  sudo systemctl reset-failed hub-opencode 2>/dev/null || true
+  sudo systemd-run --unit=hub-opencode $ENV -p Restart=always -p RestartSec=2 \
+    -p StandardOutput=append:$HOME/opencode.log -p StandardError=append:$HOME/opencode.log \
+    $OC serve --service
+fi
+sudo systemd-run --unit=hub-agent $ENV --setenv=HUB_OPENCODE_MANAGED=1 \
+  -p Restart=on-failure -p RestartSec=5 -p StartLimitIntervalSec=600 -p StartLimitBurst=10 \
+  %[4]s-p StandardOutput=append:$HOME/agent.log -p StandardError=append:$HOME/agent.log \
+  %[5]s
 echo started
-`, l.hubURL, stdin, strings.Join(args, " "))
+`, l.hubURL, tid, stopService, stdin, strings.Join(args, " "))
 }
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -356,14 +368,20 @@ func (s *Server) pauseWorker(ctx context.Context, w Worker, why string) error {
 
 // resumeWorker resumes a paused VM and restarts its listener. Restoring a
 // VM from its RAM snapshot can leave running processes' timers stuck, so
-// the listener starts fresh; the OpenCode session itself is on disk.
+// the listener and OpenCode's service start fresh; the session itself is on
+// disk. On a running VM ("Restart listener") only the listener restarts, so
+// work in progress carries on.
 func (s *Server) resumeWorker(ctx context.Context, w Worker) error {
-	if w.State == "paused" {
+	if w.Harness != "" && w.Harness != "opencode" {
+		return fmt.Errorf("this task ran %s, which hub workers no longer support; start a new task", w.Harness)
+	}
+	paused := w.State == "paused"
+	if paused {
 		if _, err := s.launcher.exe.run(ctx, "resume "+w.VM); err != nil {
 			return err
 		}
 	}
-	out, code, err := s.launcher.exe.ssh(ctx, w.VM, s.launcher.agentUnit(w.ThreadID, w.Harness, w.Model, "", true))
+	out, code, err := s.launcher.exe.ssh(ctx, w.VM, s.launcher.agentUnit(w.ThreadID, w.Model, "", true, paused))
 	if err == nil && code != 0 {
 		err = fmt.Errorf("restarting the listener: exit %d: %s", code, strings.TrimSpace(out))
 	}
