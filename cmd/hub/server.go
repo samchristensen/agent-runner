@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -75,7 +74,6 @@ type Server struct {
 	store     *Store
 	broker    *Broker
 	publicURL string
-	notifyURL string
 	http      *http.Client
 	launcher  *Launcher // nil unless the hub may start worker VMs
 	blobs     *Blobs    // nil unless attachments are configured
@@ -701,11 +699,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// notifyThread tells the human: Web Push to their devices, else exe.dev's
-// notify integration. It never blocks the request.
+// notifyThread sends the human a Web Push notification that opens the
+// thread. It never blocks the request.
 func (s *Server) notifyThread(threadID int64, titleFmt, body string) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		t, err := s.store.GetThread(ctx, threadID)
 		if err != nil {
@@ -719,30 +717,7 @@ func (s *Server) notifyThread(threadID int64, titleFmt, body string) {
 		if len(body) > 1500 {
 			body = body[:1500] + "…"
 		}
-		// Web Push first: it opens the thread. exe.dev's notify (text only)
-		// is the fallback when no device took the push.
-		if s.pushAll(ctx, pushPayload{Title: title, Body: body, ThreadID: threadID, Tag: "thread-" + strconv.FormatInt(threadID, 10), URL: pushURL(threadID)}) > 0 {
-			return
-		}
-		if s.notifyURL == "" {
-			return
-		}
-		if s.publicURL != "" {
-			body = strings.TrimSpace(body + "\n\n" + strings.TrimRight(s.publicURL, "/") + "/#/t/" + strconv.FormatInt(threadID, 10))
-		}
-		payload, _ := json.Marshal(map[string]string{"title": title, "body": body})
-		req, _ := http.NewRequestWithContext(ctx, "POST", s.notifyURL, bytes.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := s.http.Do(req)
-		if err != nil {
-			log.Printf("notify: %v", err)
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-			log.Printf("notify: %s: %s", resp.Status, b)
-		}
+		s.pushAll(ctx, pushPayload{Title: title, Body: body, ThreadID: threadID, Tag: "thread-" + strconv.FormatInt(threadID, 10), URL: pushURL(threadID)})
 	}()
 }
 

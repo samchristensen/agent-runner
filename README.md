@@ -36,8 +36,7 @@ app. In the installed app, tap **Enable alerts** on the dashboard.
 
 Notifications are Web Push sent by the hub itself (VAPID keys are made on
 first use and kept in the database). Tapping one opens that thread
-(`/#/t/<id>`). If no device is subscribed, the hub falls back to exe.dev's
-notify, which can only carry text. `POST /api/push/test?thread=ID` sends a
+(`/#/t/<id>`). exe.dev's notify is no longer used for agent events. `POST /api/push/test?thread=ID` sends a
 test push.
 
 ### How you talk back
@@ -122,8 +121,9 @@ render inline, everything else downloads.
 - **Agents elsewhere:** create a VM token
   (`ssh exe.dev ssh-key generate-api-key --vm=sam-agent-hub --label=laptop --exp=90d`),
   then set `HUB_URL=https://sam-agent-hub.exe.xyz` and `HUB_TOKEN=<token>`.
-- **Push notifications:** through exe.dev's `notify` integration, when an
-  agent asks a question or finishes/fails a thread.
+- **Push notifications:** Web Push from the hub to the installed app (see
+  above), when an agent asks a question, is blocked, or finishes/fails a
+  thread. Nothing is sent until a device taps **Enable alerts**.
 
 ### API
 
@@ -154,7 +154,7 @@ same response.
 ```
 go test ./...
 go build -o bin/hub ./cmd/hub
-HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db --notify-url off
+HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db
 deploy/s3.sh sam-agent-hub          # once: the S3-compatible store for attachments
 deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service, install autodeploy
 ```

@@ -35,5 +35,5 @@ You are probably running *through* this hub, so:
 ```
 go test ./...
 go build -o bin/hub ./cmd/hub
-HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db --notify-url off
+HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db
 ```

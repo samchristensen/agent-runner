@@ -5,12 +5,14 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testPushSub(t *testing.T, endpoint string) (p256dh, auth string) {
@@ -111,5 +113,42 @@ func TestManifestServed(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/manifest+json" {
 		t.Fatalf("%d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
+// An agent's ask or finish reaches a subscribed device as a push for that thread.
+func TestEventsSendPush(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := make(chan struct{}, 8)
+	push := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- struct{}{}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer push.Close()
+	api := httptest.NewServer((&Server{store: store, broker: &Broker{}, http: push.Client()}).routes())
+	defer api.Close()
+	p, a := testPushSub(t, "/dev")
+	if err := store.AddPushSub(context.Background(), push.URL+"/dev", p, a, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_, out := call(t, &httptest.Server{URL: api.URL}, "POST", "/api/threads", map[string]string{"agent": "a1", "title": "task"})
+	tid := int(out["thread"].(map[string]any)["id"].(float64))
+	call(t, &httptest.Server{URL: api.URL}, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]string{"kind": "ask", "body": "ok?"})
+	call(t, &httptest.Server{URL: api.URL}, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]string{"kind": "say", "body": "quiet"})
+	call(t, &httptest.Server{URL: api.URL}, "POST", fmt.Sprintf("/api/threads/%d/status", tid), map[string]string{"status": "done", "summary": "fin"})
+	for i, what := range []string{"ask", "done"} {
+		select {
+		case <-hits:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no push for %s (%d)", what, i)
+		}
+	}
+	select {
+	case <-hits:
+		t.Fatal("a plain say pushed")
+	case <-time.After(300 * time.Millisecond):
 	}
 }

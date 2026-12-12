@@ -78,7 +78,7 @@ HUMAN / GENERAL COMMANDS
   hub stop THREAD_ID [TEXT...]           stop an agent's current turn
   hub skill [install]                    print the agent skill, or install it for OpenCode,
                                          Claude Code, Codex (~/.agents) and Pi
-  hub serve [--addr :8000] [--db PATH] [--public-url URL] [--notify-url URL|off]
+  hub serve [--addr :8000] [--db PATH] [--public-url URL]
   hub version [-v]                       this binary's version; -v: its full commit, and the
                                          commit the hub is running (with its GitHub link)
 
@@ -136,16 +136,12 @@ func main() {
 
 func serve(args []string) error {
 	home, _ := os.UserHomeDir()
-	o, err := parseArgs(args, map[string]string{"addr": "", "db": "", "public-url": "", "notify-url": ""}, nil, false)
+	o, err := parseArgs(args, map[string]string{"addr": "", "db": "", "public-url": "", "notify-url": ""}, nil, false) // notify-url: accepted and ignored, old units may pass it
 	if err != nil {
 		return err
 	}
 	addr := o.get("addr", env("HUB_ADDR", ":8000"))
 	dbPath := o.get("db", env("HUB_DB", filepath.Join(home, ".local/share/hub/hub.db")))
-	notify := o.get("notify-url", env("HUB_NOTIFY_URL", "https://notify.int.exe.xyz/"))
-	if notify == "off" {
-		notify = ""
-	}
 	store, err := OpenStore(dbPath)
 	if err != nil {
 		return err
@@ -154,7 +150,6 @@ func serve(args []string) error {
 		store:     store,
 		broker:    &Broker{},
 		publicURL: o.get("public-url", os.Getenv("HUB_PUBLIC_URL")),
-		notifyURL: notify,
 		http:      &http.Client{Timeout: 15 * time.Second},
 	}
 	if s.launcher, err = loadLauncher(); err != nil {
