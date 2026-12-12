@@ -39,7 +39,7 @@ AGENT COMMANDS (run inside your working directory)
                                   (reuses this directory's active thread; --new forces one)
  live status (silent, replaced in place)
   hub now TEXT...                 what you're doing right now (no text clears it)
-  hub plan TEXT|-                 your checklist, one item per line ("[x] item" = done)
+  hub plan ITEM...|-              your checklist: one item per argument or line ("[x] item" = done)
   hub plan check|uncheck N...     tick items; also: hub plan add TEXT, hub plan clear
   hub progress DONE/TOTAL [LABEL] progress bar; hub progress clear
   hub summary TEXT...             one line under the thread title

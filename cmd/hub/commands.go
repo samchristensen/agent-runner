@@ -94,7 +94,7 @@ func (c *client) post(o parsedArgs, kind string) error {
 // state updates the thread's live state:
 //
 //	hub now TEXT...                     what you're doing right now (empty clears)
-//	hub plan TEXT|-                     replace the plan: one item per line, "[x]" marks done
+//	hub plan ITEM... | TEXT | -         replace the plan: one item per argument or per line, "[x]" marks done
 //	hub plan check|uncheck N...         tick or untick items (1-based)
 //	hub plan add TEXT...                append an item
 //	hub plan clear
@@ -154,9 +154,14 @@ func (c *client) state(o parsedArgs, cmd string) error {
 		case "clear":
 			in["plan"] = []PlanItem{}
 		default:
-			t, err := text(o.args, true)
-			if err != nil {
-				return err
+			// One argument (or - for stdin) holds one item per line;
+			// several arguments are one item each.
+			t := strings.Join(o.args, "\n")
+			if len(o.args) == 1 {
+				var err error
+				if t, err = text(o.args, true); err != nil {
+					return err
+				}
 			}
 			in["plan"] = parsePlan(t)
 		}

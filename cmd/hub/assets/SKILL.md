@@ -35,6 +35,7 @@ hub plan - <<'EOF'                         # your checklist; one item per line, 
 [ ] Fix the cache expiry
 [ ] Add tests
 EOF
+hub plan "Reproduce" "Fix" "Test"         # or one item per argument
 hub plan check 2                           # tick items (hub plan uncheck N, hub plan add TEXT)
 hub progress 3/7 "tables migrated"         # for countable work; hub progress clear
 hub summary "Fix is in; waiting on CI"     # one line under the title
