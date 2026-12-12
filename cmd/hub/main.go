@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,6 +18,12 @@ import (
 var version = "dev"
 
 const usage = `hub — a message hub for you and your coding agents
+
+STARTING TASKS (the hub creates a worker VM per task)
+  hub run [--repo owner/name] [--model M] [--title T] TASK...|-
+                                  start a task; OpenCode works on it in a fresh VM and
+                                  reports in its own thread. Workers pause after a quiet
+                                  spell, wake when you reply, and are deleted later.
 
 RUNNING AN AGENT (on a worker VM)
   hub agent [--harness opencode] [--model M] [--title T] PROMPT...|-
@@ -119,6 +126,13 @@ func serve(args []string) error {
 		publicURL: o.get("public-url", os.Getenv("HUB_PUBLIC_URL")),
 		notifyURL: notify,
 		http:      &http.Client{Timeout: 15 * time.Second},
+	}
+	if s.launcher, err = loadLauncher(); err != nil {
+		return err
+	}
+	if s.launcher != nil {
+		log.Printf("launcher on: repos %v, pause after %s, delete after %s", s.launcher.repoList(), s.launcher.pauseAfter, s.launcher.deleteAfter)
+		go s.reaper(context.Background())
 	}
 	srv := &http.Server{
 		Addr:              addr,

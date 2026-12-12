@@ -113,9 +113,46 @@ How workers reach LiteLLM without holding a key:
 exe.dev's own model gateway is also available on every VM (`exe-p-…` model
 IDs in OpenCode, billed to exe.dev credits) as a fallback.
 
+## Tasks and worker VMs
+
+Start a task from the hub UI (**+ New task**) or from any of your machines:
+
+```
+hub run --repo samchristensen/bigtuna-blog "Add tags under each post; push to main."
+```
+
+The hub creates a fresh VM for it, the worker bootstrap sets it up, the repo
+is cloned to `~/work`, and `hub agent` runs OpenCode on the task. The thread
+exists from the moment you submit, owned by the new VM.
+
+**Talking to it.** `hub agent` stays alive after OpenCode's turn: your next
+message resumes the same OpenCode session (`ses_hubthread<ID>`), with all its
+context. Delivery is at-least-once (`/listen` + `/ack`), so a reply sent
+while the VM is paused or a connection drops is never lost.
+
+**Lifecycle** (configurable in `/etc/default/hub`, see `deploy/hub.env.example`):
+
+| When | What happens |
+|---|---|
+| The agent isn't working (waiting on you, listening, done, failed) and the thread has been quiet for `HUB_PAUSE_AFTER` (10m) | VM paused: RAM snapshot to disk, no CPU or memory used |
+| You reply in a paused thread | VM resumed and its listener restarted; the agent picks up your message in seconds |
+| No activity for `HUB_DELETE_AFTER` (72h) | VM deleted; the thread stays |
+
+You can also pause, resume (restart the listener), or delete a worker from
+the thread header.
+
+**Permissions.** The hub manages VMs with an exe.dev API token limited to
+`new, ls, ssh, rm, pause, resume` on VMs tagged `hub-worker`, the tag every
+VM it creates gets, so it can't touch your other VMs. Such a token can't
+attach integrations, so workers get theirs through the `hub-worker` tag:
+`litellm`, `dotfiles`, and the GitHub integrations for the repos in
+`HUB_REPOS`. Any hub worker can therefore reach any of those repos. Workers
+can't start other workers.
+
 ## Roadmap
 
 1. ~~Hub core: threads, CLI, web UI, push notifications~~
 2. MCP server with the same verbs, for agents that prefer tools
 3. GitHub events: PRs, CI, and reviews flow into threads automatically
-4. Task dispatch: start a worker VM per task; each worker joins the hub
+4. ~~Task dispatch: a worker VM per task, conversation via `hub agent`, pause/wake/delete~~
+5. Self-deploy: the hub updates itself when `main` changes

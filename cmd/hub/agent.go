@@ -115,6 +115,9 @@ func (c *client) agent(o parsedArgs) error {
 			continue
 		}
 		c.setStatus(tid, "running", "")
+		// Acknowledge before the turn: if this listener dies mid-turn, a new
+		// one shouldn't replay the same messages.
+		c.ack(tid, int64(num(msgs[len(msgs)-1]["id"])))
 		c.turn(ctx, tid, h.resume(session, model, humanPrompt(msgs)))
 	}
 	logf("stopped")
@@ -133,6 +136,9 @@ func (c *client) turn(ctx context.Context, tid int64, argv []string) {
 	if ctx.Err() != nil {
 		return
 	}
+	// Messages the agent already read during its turn (hub command output)
+	// don't need to be sent again.
+	c.ack(tid, 0)
 	status := c.threadStatus(tid)
 	note := "Turn ended. Reply here to continue."
 	if err != nil {
@@ -143,18 +149,30 @@ func (c *client) turn(ctx context.Context, tid int64, argv []string) {
 	}
 }
 
-// waitForHuman blocks until the human writes in the thread.
+// waitForHuman blocks until the human writes something the listener hasn't
+// acknowledged. Delivery is at-least-once: nothing is marked delivered until
+// ack, so a response lost in transit is sent again on the next poll.
 func (c *client) waitForHuman(ctx context.Context, tid int64) ([]map[string]any, error) {
 	for ctx.Err() == nil {
-		out, err := c.do("GET", fmt.Sprintf("/api/threads/%d/inbox?wait=540", tid), nil, 10*time.Minute)
+		// Short polls: if the VM is paused and resumed mid-poll, the dead
+		// connection is noticed within a minute and a half.
+		out, err := c.do("GET", fmt.Sprintf("/api/threads/%d/listen?wait=50", tid), nil, 80*time.Second)
 		if err != nil {
 			return nil, err
 		}
-		if msgs := list(out["inbox"]); len(msgs) > 0 {
+		if msgs := list(out["messages"]); len(msgs) > 0 {
 			return msgs, nil
 		}
 	}
 	return nil, ctx.Err()
+}
+
+func (c *client) ack(tid, upto int64) {
+	q := *c
+	q.json = false
+	if _, err := q.do("POST", fmt.Sprintf("/api/threads/%d/ack", tid), map[string]int64{"upto": upto}, 15*time.Second); err != nil {
+		logf("ack: %v", err)
+	}
 }
 
 func humanPrompt(msgs []map[string]any) string {

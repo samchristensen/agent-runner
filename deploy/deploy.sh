@@ -37,6 +37,8 @@ User=$USER_NAME
 Environment=HUB_ADDR=:8000
 Environment=HUB_DB=/home/$USER_NAME/.local/share/hub/hub.db
 Environment=HUB_PUBLIC_URL=https://$VM.exe.xyz
+# Launcher settings (see deploy/hub.env.example); optional.
+EnvironmentFile=-/etc/default/hub
 ExecStart=/usr/local/bin/hub serve
 Restart=always
 RestartSec=2

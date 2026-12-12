@@ -15,7 +15,7 @@
   <aside id="sidebar">
     <header class="side-head">
       <a href="#/" class="brand"><span class="logo">🛰️</span> hub</a>
-      <span id="conn" class="conn" title="Live updates"></span>
+      <span class="side-actions"><button class="btn new-task-btn" hidden>+ New task</button><span id="conn" class="conn" title="Live updates"></span></span>
     </header>
     <div class="search"><input id="search" type="search" placeholder="Search threads" autocomplete="off"></div>
     <nav id="threads"></nav>
@@ -38,6 +38,23 @@
     </section>
   </main>
 </div>
+<dialog id="new-task">
+  <form id="task-form" method="dialog">
+    <div class="dlg-head"><h2>New task</h2><button type="button" class="x" id="task-cancel" aria-label="Close">✕</button></div>
+    <label>Repository
+      <select id="task-repo"></select>
+    </label>
+    <label>What should the agent do?
+      <textarea id="task-prompt" rows="7" placeholder="Describe the task like you would to a colleague: what to change, how you'll judge it, and whether to open a PR or push to main." required></textarea>
+    </label>
+    <details><summary>Options</summary>
+      <label>Title <input id="task-title" placeholder="Defaults to the first line"></label>
+      <label>Model <input id="task-model" placeholder="Default"></label>
+    </details>
+    <p class="hint" id="task-hint"></p>
+    <div class="dlg-actions"><button type="submit" class="btn" id="task-submit">Start worker</button></div>
+  </form>
+</dialog>
 <script src="app.js"></script>
 </body>
 </html>

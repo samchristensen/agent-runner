@@ -75,6 +75,21 @@ var migrations = []string{
 	`ALTER TABLE threads ADD COLUMN source_vm TEXT NOT NULL DEFAULT '';
 	 UPDATE threads SET source_vm = (SELECT source_vm FROM agents WHERE agents.id = threads.agent_id);
 	 CREATE INDEX threads_source_vm ON threads(source_vm);`,
+	// 3: worker VMs the hub launched, one per task thread.
+	`CREATE TABLE workers (
+	   thread_id  INTEGER PRIMARY KEY REFERENCES threads(id),
+	   vm         TEXT NOT NULL UNIQUE,
+	   state      TEXT NOT NULL, -- creating | running | paused | deleted | failed
+	   repo       TEXT NOT NULL DEFAULT '',
+	   model      TEXT NOT NULL DEFAULT '',
+	   error      TEXT NOT NULL DEFAULT '',
+	   created_at INTEGER NOT NULL,
+	   updated_at INTEGER NOT NULL
+	 );`,
+	// 4: the listener's own cursor, advanced only when it acknowledges, so
+	// a reply lost in transit (say, the VM paused mid-request) is resent.
+	`ALTER TABLE threads ADD COLUMN listener_cursor INTEGER NOT NULL DEFAULT 0;
+	 UPDATE threads SET listener_cursor = agent_cursor;`,
 }
 
 type Store struct{ db *sql.DB }
@@ -96,6 +111,8 @@ type Thread struct {
 	OpenQuestions  int        `json:"open_questions"`
 	OpenQuestion   string     `json:"open_question"`    // the oldest unanswered question
 	OpenQuestionID int64      `json:"open_question_id"` // its message id (0 if none)
+	WorkerVM       string     `json:"worker_vm"`        // set when the hub launched this thread\'s VM
+	WorkerState    string     `json:"worker_state"`     // creating | running | paused | deleted | failed
 	LastMessage    string     `json:"last_message"`
 	Artifacts      []Artifact `json:"artifacts"`
 }
@@ -184,15 +201,16 @@ const threadCols = `
   COALESCE((SELECT body FROM messages m WHERE m.thread_id = t.id AND m.kind IN ('say','ask')
      ORDER BY m.id DESC LIMIT 1), ''),
   COALESCE((SELECT q.id || char(31) || q.body FROM messages q WHERE q.thread_id = t.id AND q.kind = 'ask'
-     AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id) ORDER BY q.id LIMIT 1), '')
-FROM threads t JOIN agents a ON a.id = t.agent_id`
+     AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id) ORDER BY q.id LIMIT 1), ''),
+  COALESCE(w.vm, ''), COALESCE(w.state, '')
+FROM threads t JOIN agents a ON a.id = t.agent_id LEFT JOIN workers w ON w.thread_id = t.id`
 
 func scanThread(row interface{ Scan(...any) error }) (Thread, error) {
 	var t Thread
 	var open string
 	err := row.Scan(&t.ID, &t.Agent, &t.AgentKind, &t.Host, &t.SourceVM, &t.Title, &t.Repo,
 		&t.Branch, &t.Cwd, &t.Status, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
-		&t.OpenQuestions, &t.LastMessage, &open)
+		&t.OpenQuestions, &t.LastMessage, &open, &t.WorkerVM, &t.WorkerState)
 	if id, body, ok := strings.Cut(open, "\x1f"); ok {
 		t.OpenQuestionID, _ = strconv.ParseInt(id, 10, 64)
 		t.OpenQuestion = body
@@ -536,4 +554,141 @@ func (s *Store) Reply(ctx context.Context, msgID int64) (*Message, error) {
 		return nil, err
 	}
 	return &ms[0], nil
+}
+
+// --- workers ---
+
+type TaskInput struct {
+	VM     string
+	Repo   string
+	Title  string
+	Prompt string
+	Model  string
+}
+
+type Worker struct {
+	ThreadID     int64
+	VM           string
+	State        string
+	Repo         string
+	Model        string
+	ThreadStatus string
+	ActiveAt     int64 // the thread's last activity
+}
+
+// CreateTask creates a thread owned by a worker VM that doesn't exist yet,
+// with the task as your first message, and records the worker.
+func (s *Store) CreateTask(ctx context.Context, in TaskInput) (Thread, error) {
+	ts := now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer tx.Rollback()
+	var agentID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO agents (name, kind, host, source_vm, created_at, last_seen_at)
+		VALUES (?, 'opencode', ?, ?, ?, ?) RETURNING id`, "opencode@"+in.VM, in.VM, in.VM, ts, ts).Scan(&agentID); err != nil {
+		return Thread{}, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO threads (agent_id, title, repo, source_vm, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'running', ?, ?)`, agentID, in.Title, in.Repo, in.VM, ts, ts)
+	if err != nil {
+		return Thread{}, err
+	}
+	tid, _ := res.LastInsertId()
+	res, err = tx.ExecContext(ctx, `INSERT INTO messages (thread_id, author, kind, body, created_at) VALUES (?, 'human', 'say', ?, ?)`, tid, in.Prompt, ts)
+	if err != nil {
+		return Thread{}, err
+	}
+	mid, _ := res.LastInsertId()
+	// The agent gets the task as its prompt, not from its inbox.
+	if _, err := tx.ExecContext(ctx, `UPDATE threads SET agent_cursor = ?, listener_cursor = ? WHERE id = ?`, mid, mid, tid); err != nil {
+		return Thread{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workers (thread_id, vm, state, repo, model, created_at, updated_at)
+		VALUES (?, ?, 'creating', ?, ?, ?, ?)`, tid, in.VM, in.Repo, in.Model, ts, ts); err != nil {
+		return Thread{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Thread{}, err
+	}
+	return s.GetThread(ctx, tid)
+}
+
+func (s *Store) SetWorkerState(ctx context.Context, threadID int64, state, errMsg string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE workers SET state = ?, error = ?, updated_at = ? WHERE thread_id = ?`, state, errMsg, now(), threadID)
+	return err
+}
+
+func (s *Store) Workers(ctx context.Context, states ...string) ([]Worker, error) {
+	var args []any
+	q := `SELECT w.thread_id, w.vm, w.state, w.repo, w.model, t.status, t.updated_at
+	      FROM workers w JOIN threads t ON t.id = w.thread_id`
+	if len(states) > 0 {
+		q += ` WHERE w.state IN (` + placeholders(states, &args) + `)`
+	}
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY w.thread_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Worker
+	for rows.Next() {
+		var w Worker
+		if err := rows.Scan(&w.ThreadID, &w.VM, &w.State, &w.Repo, &w.Model, &w.ThreadStatus, &w.ActiveAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) WorkerFor(ctx context.Context, threadID int64) (*Worker, error) {
+	ws, err := s.Workers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range ws {
+		if w.ThreadID == threadID {
+			return &w, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Store) IsWorkerVM(ctx context.Context, vm string) bool {
+	var n int
+	s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM workers WHERE vm = ?`, vm).Scan(&n)
+	return n > 0
+}
+
+// Note posts a system line in a thread (worker lifecycle and the like).
+func (s *Store) Note(ctx context.Context, threadID int64, body string) (Message, error) {
+	return s.AddMessage(ctx, threadID, "system", "say", body, nil)
+}
+
+// Listen returns your messages the thread's listener hasn't acknowledged.
+// It doesn't move any cursor: delivery is confirmed with Ack.
+func (s *Store) Listen(ctx context.Context, threadID int64) ([]Message, error) {
+	var cursor int64
+	if err := s.db.QueryRowContext(ctx, `SELECT listener_cursor FROM threads WHERE id = ?`, threadID).Scan(&cursor); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.queryMessages(ctx, `WHERE m.thread_id = ? AND m.author = 'human' AND m.id > ? ORDER BY m.id`, threadID, cursor)
+}
+
+// Ack records that the listener handed messages up to upto to the agent
+// (which also means the agent's own inbox needn't show them again). With
+// upto = 0, it catches the listener up with what the agent already read.
+func (s *Store) Ack(ctx context.Context, threadID, upto int64) error {
+	var err error
+	if upto > 0 {
+		_, err = s.db.ExecContext(ctx, `UPDATE threads SET listener_cursor = MAX(listener_cursor, ?), agent_cursor = MAX(agent_cursor, ?) WHERE id = ?`, upto, upto, threadID)
+	} else {
+		_, err = s.db.ExecContext(ctx, `UPDATE threads SET listener_cursor = MAX(listener_cursor, agent_cursor) WHERE id = ?`, threadID)
+	}
+	return err
 }

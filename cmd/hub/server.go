@@ -76,6 +76,7 @@ type Server struct {
 	publicURL string
 	notifyURL string
 	http      *http.Client
+	launcher  *Launcher // nil unless the hub may start worker VMs
 }
 
 func (s *Server) routes() http.Handler {
@@ -89,8 +90,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/threads/{id}/artifacts", s.postArtifact)
 	mux.HandleFunc("GET /api/threads/{id}/inbox", s.getInbox)
 	mux.HandleFunc("GET /api/messages/{id}/reply", s.getReply)
+	mux.HandleFunc("GET /api/threads/{id}/listen", s.listen)
+	mux.HandleFunc("POST /api/threads/{id}/ack", s.ack)
 	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("GET /api/me", s.me)
+	mux.HandleFunc("GET /api/config", s.config)
+	mux.HandleFunc("POST /api/tasks", s.createTask)
+	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
 	mux.HandleFunc("GET /bootstrap.sh", s.bootstrap)
 	mux.HandleFunc("GET /dl/hub", s.downloadSelf)
 
@@ -319,6 +325,9 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if m.Kind == "ask" && m.Author == "agent" {
 		s.notifyThread(id, "❓ %s asks", m.Body)
 	}
+	if m.Author == "human" {
+		go s.wake(id)
+	}
 	resp := map[string]any{"message": m}
 	if in.Author == "agent" {
 		resp = s.withInbox(r, id, resp)
@@ -447,6 +456,54 @@ func (s *Server) getInbox(w http.ResponseWriter, r *http.Request) {
 		inbox = []Message{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbox": inbox})
+}
+
+// listen long-polls for your messages that the thread's listener (hub
+// agent) hasn't acknowledged yet. Unlike the inbox, it never marks anything
+// delivered, so a response lost on the way is simply sent again.
+func (s *Server) listen(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if _, ok := s.ownThread(w, r, id); !ok {
+		return
+	}
+	var msgs []Message
+	err := s.waitFor(r.Context(), id, waitParam(r), func() (bool, error) {
+		var err error
+		msgs, err = s.store.Listen(r.Context(), id)
+		return len(msgs) > 0, err
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		storeError(w, err)
+		return
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (s *Server) ack(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Upto int64 `json:"upto"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if _, ok := s.ownThread(w, r, id); !ok {
+		return
+	}
+	if err := s.store.Ack(r.Context(), id, in.Upto); err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) getReply(w http.ResponseWriter, r *http.Request) {

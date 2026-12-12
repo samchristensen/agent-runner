@@ -155,3 +155,27 @@ func TestIntegrationLinksBecomePublic(t *testing.T) {
 		t.Fatalf("body = %v", b)
 	}
 }
+
+func TestListenIsAtLeastOnce(t *testing.T) {
+	ts := newTestServer(t)
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"})
+	id := int(out["thread"].(map[string]any)["id"].(float64))
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", id), map[string]any{"author": "human", "body": "hi"})
+	for i := 0; i < 2; i++ { // unacknowledged: delivered again
+		_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/listen", id), nil)
+		if n := len(out["messages"].([]any)); n != 1 {
+			t.Fatalf("poll %d: %d messages, want 1", i, n)
+		}
+	}
+	mid := out["messages"].([]any)[0].(map[string]any)["id"]
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/ack", id), map[string]any{"upto": mid})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/listen", id), nil)
+	if n := len(out["messages"].([]any)); n != 0 {
+		t.Fatalf("after ack: %d messages, want 0", n)
+	}
+	// The ack also keeps the agent's inbox from repeating it.
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/inbox", id), nil)
+	if n := len(out["inbox"].([]any)); n != 0 {
+		t.Fatalf("inbox after ack: %d, want 0", n)
+	}
+}

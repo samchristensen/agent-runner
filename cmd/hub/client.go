@@ -106,7 +106,7 @@ func (c *client) do(method, path string, in any, timeout time.Duration) (map[str
 
 func runClient(cmd string, args []string) error {
 	valued := map[string]string{"thread": "t", "timeout": "", "status": "", "limit": "", "agent": "", "kind": "", "repo": "", "branch": "", "title": "", "wait": "", "harness": "", "model": "", "session": ""}
-	lenient := map[string]bool{"say": true, "ask": true, "done": true, "fail": true, "status": true, "tell": true, "reply": true, "join": true, "link": true, "pr": true}[cmd]
+	lenient := map[string]bool{"run": true, "say": true, "ask": true, "done": true, "fail": true, "status": true, "tell": true, "reply": true, "join": true, "link": true, "pr": true}[cmd]
 	o, err := parseArgs(args, valued, []string{"json", "new", "resume"}, lenient)
 	if err != nil {
 		return err
@@ -118,6 +118,20 @@ func runClient(cmd string, args []string) error {
 		return skill(o.args)
 	case "agent":
 		return c.agent(o)
+	case "run":
+		prompt, err := text(o.args, true)
+		if err != nil {
+			return errors.New("usage: hub run [--repo owner/name] [--model M] [--title T] TASK...|-")
+		}
+		out, err := c.do("POST", "/api/tasks", map[string]string{"repo": o.get("repo", ""), "prompt": prompt, "title": o.get("title", ""), "model": o.get("model", "")}, 60*time.Second)
+		if err != nil {
+			return err
+		}
+		if !c.json {
+			t := out["thread"].(map[string]any)
+			fmt.Printf("started thread %d on worker %s. Follow it with: hub show %d (or in the hub UI)\n", int(num(t["id"])), str(t["worker_vm"]), int(num(t["id"])))
+		}
+		return nil
 	case "join":
 		return c.join(o)
 	case "say", "ask":

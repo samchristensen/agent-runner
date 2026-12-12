@@ -1,0 +1,412 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Launcher starts a worker VM per task and manages its lifecycle:
+// pause it when the thread goes quiet, wake it when you reply, delete it
+// after a long silence. Configured from the environment (see loadLauncher).
+type Launcher struct {
+	exe          *exeClient
+	repos        map[string]string // "owner/repo" -> GitHub integration name
+	hubURL       string            // the hub as seen from workers
+	defaultModel string
+	gitName      string
+	gitEmail     string
+	vmPrefix     string
+	pauseAfter   time.Duration
+	deleteAfter  time.Duration
+}
+
+func loadLauncher() (*Launcher, error) {
+	tokenFile := os.Getenv("HUB_EXE_TOKEN_FILE")
+	if tokenFile == "" {
+		return nil, nil // launcher disabled
+	}
+	b, err := os.ReadFile(tokenFile)
+	if err != nil {
+		return nil, fmt.Errorf("HUB_EXE_TOKEN_FILE: %w", err)
+	}
+	l := &Launcher{
+		exe:          newExeClient(strings.TrimSpace(string(b))),
+		repos:        map[string]string{},
+		hubURL:       env("HUB_WORKER_HUB_URL", "https://hub.int.exe.xyz"),
+		defaultModel: os.Getenv("HUB_DEFAULT_MODEL"),
+		gitName:      os.Getenv("HUB_GIT_NAME"),
+		gitEmail:     os.Getenv("HUB_GIT_EMAIL"),
+		vmPrefix:     env("HUB_VM_PREFIX", "hubw"),
+	}
+	// HUB_REPOS="owner/repo=integration,owner/other=integration2"
+	for _, pair := range strings.Split(os.Getenv("HUB_REPOS"), ",") {
+		if repo, integ, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
+			l.repos[repo] = integ
+		}
+	}
+	if l.pauseAfter, err = time.ParseDuration(env("HUB_PAUSE_AFTER", "10m")); err != nil {
+		return nil, fmt.Errorf("HUB_PAUSE_AFTER: %w", err)
+	}
+	if l.deleteAfter, err = time.ParseDuration(env("HUB_DELETE_AFTER", "72h")); err != nil {
+		return nil, fmt.Errorf("HUB_DELETE_AFTER: %w", err)
+	}
+	return l, nil
+}
+
+func (l *Launcher) repoList() []string {
+	out := make([]string, 0, len(l.repos))
+	for r := range l.repos {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ---------- HTTP ----------
+
+func (s *Server) config(w http.ResponseWriter, r *http.Request) {
+	cfg := map[string]any{"launcher": s.launcher != nil}
+	if l := s.launcher; l != nil {
+		cfg["repos"] = l.repoList()
+		cfg["default_model"] = l.defaultModel
+		cfg["pause_after"] = l.pauseAfter.String()
+		cfg["delete_after"] = l.deleteAfter.String()
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+// createTask starts a task on a new worker VM. You (or an agent on one of
+// your own machines) can call it; hub workers can't spawn more workers.
+func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
+	l := s.launcher
+	if l == nil {
+		httpError(w, http.StatusServiceUnavailable, "the launcher isn't configured on this hub (HUB_EXE_TOKEN_FILE)")
+		return
+	}
+	if vm := callerVM(r); vm != "" && s.store.IsWorkerVM(r.Context(), vm) {
+		httpError(w, http.StatusForbidden, "workers can't start other workers")
+		return
+	}
+	var in struct {
+		Repo   string `json:"repo"`
+		Prompt string `json:"prompt"`
+		Title  string `json:"title"`
+		Model  string `json:"model"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	in.Prompt = strings.TrimSpace(in.Prompt)
+	if in.Prompt == "" {
+		httpError(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+	if in.Repo != "" {
+		if _, ok := l.repos[in.Repo]; !ok {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("unknown repo %q; known: %s", in.Repo, strings.Join(l.repoList(), ", ")))
+			return
+		}
+	}
+	if in.Title == "" {
+		in.Title = firstLine(in.Prompt, 80)
+	}
+	if in.Model == "" {
+		in.Model = l.defaultModel
+	}
+	suffix := make([]byte, 3)
+	rand.Read(suffix)
+	vm := fmt.Sprintf("%s-%s", l.vmPrefix, hex.EncodeToString(suffix))
+	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
+	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt)
+	writeJSON(w, http.StatusCreated, map[string]any{"thread": t})
+}
+
+// workerAction lets you pause, resume, or delete a thread's worker by hand.
+func (s *Server) workerAction(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if callerVM(r) != "" {
+		httpError(w, http.StatusForbidden, "only the human can manage workers")
+		return
+	}
+	var in struct {
+		Action string `json:"action"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	wk, err := s.store.WorkerFor(r.Context(), id)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	if wk == nil || s.launcher == nil {
+		httpError(w, http.StatusNotFound, "this thread has no worker VM")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	switch in.Action {
+	case "pause":
+		err = s.pauseWorker(ctx, *wk, "Paused by you.")
+	case "resume":
+		err = s.resumeWorker(ctx, *wk)
+	case "delete":
+		err = s.deleteWorker(ctx, *wk, "Deleted by you.")
+	default:
+		httpError(w, http.StatusBadRequest, "action must be pause, resume, or delete")
+		return
+	}
+	if err != nil {
+		httpError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------- lifecycle ----------
+
+func (s *Server) note(threadID int64, format string, args ...any) {
+	m, err := s.store.Note(context.Background(), threadID, fmt.Sprintf(format, args...))
+	if err != nil {
+		log.Printf("note %d: %v", threadID, err)
+		return
+	}
+	s.broker.Publish(Event{Type: "message", ThreadID: threadID, MessageID: m.ID})
+}
+
+func (s *Server) setWorker(threadID int64, state, errMsg string) {
+	if err := s.store.SetWorkerState(context.Background(), threadID, state, errMsg); err != nil {
+		log.Printf("worker %d: %v", threadID, err)
+	}
+	s.broker.Publish(Event{Type: "thread", ThreadID: threadID})
+}
+
+const workerSetup = `#!/bin/bash
+curl -fsSL --retry 10 --retry-all-errors %s/bootstrap.sh -o /tmp/hub-bootstrap.sh && bash /tmp/hub-bootstrap.sh`
+
+// launch creates the VM, waits for the bootstrap, clones the repo, and
+// starts `hub agent` on it. Failures land in the thread.
+func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
+	l := s.launcher
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	fail := func(step string, err error) {
+		log.Printf("launch %d (%s): %s: %v", tid, vm, step, err)
+		state := "failed" // the VM exists; kept for a look, deleted by the reaper later
+		if step == "create VM" {
+			state = "deleted" // there's no VM to clean up
+		}
+		s.setWorker(tid, state, step+": "+err.Error())
+		if t, e := s.store.SetStatus(context.Background(), tid, "failed", fmt.Sprintf("Couldn't start the worker (%s): %v", step, err)); e == nil {
+			s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
+		}
+	}
+
+	cmd := fmt.Sprintf(`new --name=%s --no-email --comment="hub task #%d" --setup-script="%s" --json`,
+		vm, tid, strings.ReplaceAll(fmt.Sprintf(workerSetup, l.hubURL), "\n", `\n`))
+	// Repo access comes from the GitHub integrations attached to the
+	// hub-worker tag: a tag-scoped token can't attach integrations itself.
+	if _, err := l.exe.run(ctx, cmd); err != nil {
+		fail("create VM", err)
+		return
+	}
+	s.note(tid, "Worker VM **%s** created. Setting it up… ([terminal](https://%s.xterm.exe.xyz/))", vm, vm)
+
+	// Wait for the bootstrap (hub CLI, dotfiles, skills, model gateway).
+	deadline := time.Now().Add(6 * time.Minute)
+	for {
+		out, code, err := l.exe.ssh(ctx, vm, `test -f ~/.hub-bootstrap-ok && echo ready || (test -f ~/hub-bootstrap.log && grep -q "finished with problems" ~/hub-bootstrap.log && tail -5 ~/hub-bootstrap.log && exit 3) || echo waiting`)
+		if err == nil && code == 0 && strings.Contains(out, "ready") {
+			break
+		}
+		if code == 3 {
+			fail("bootstrap", fmt.Errorf("%s", strings.TrimSpace(out)))
+			return
+		}
+		if time.Now().After(deadline) {
+			fail("bootstrap", fmt.Errorf("not ready after 6 minutes (last: %v %s)", err, strings.TrimSpace(out)))
+			return
+		}
+		time.Sleep(5 * time.Second)
+	}
+
+	workdir := "~/work"
+	script := "set -euo pipefail\n"
+	if l.gitName != "" {
+		script += fmt.Sprintf("git config --global user.name %s\n", shq(l.gitName))
+	}
+	if l.gitEmail != "" {
+		script += fmt.Sprintf("git config --global user.email %s\n", shq(l.gitEmail))
+	}
+	if repo != "" {
+		script += fmt.Sprintf("git clone -q https://github.int.exe.xyz/%s.git %s\n", repo, workdir)
+	} else {
+		script += "mkdir -p " + workdir + "\n"
+	}
+	script += fmt.Sprintf("echo %s | base64 -d > ~/task.md\n", base64.StdEncoding.EncodeToString([]byte(prompt)))
+	script += l.agentUnit(tid, model, title, false)
+	out, code, err := l.exe.ssh(ctx, vm, script)
+	if err != nil || code != 0 {
+		if err == nil {
+			err = fmt.Errorf("exit %d: %s", code, strings.TrimSpace(out))
+		}
+		fail("start agent", err)
+		return
+	}
+	s.setWorker(tid, "running", "")
+	m := model
+	if m == "" {
+		m = "its default model"
+	}
+	s.note(tid, "OpenCode started on %s with %s.", vm, m)
+}
+
+// agentUnit returns a script that (re)starts `hub agent` for a thread as a
+// transient systemd unit: it survives the SSH session, logs to ~/agent.log,
+// and is easy to inspect (systemctl status hub-agent). With resume, it only
+// listens: the next message from you resumes the saved OpenCode session.
+func (l *Launcher) agentUnit(tid int64, model, title string, resume bool) string {
+	args := []string{"/home/exedev/.local/bin/hub", "agent", "-t", fmt.Sprint(tid)}
+	if model != "" {
+		args = append(args, "--model", shq(model))
+	}
+	stdin := ""
+	if resume {
+		args = append(args, "--resume")
+	} else {
+		args = append(args, "--title", shq(title), "-")
+		stdin = "-p StandardInput=file:$HOME/task.md "
+	}
+	return fmt.Sprintf(`curl -fsSL %[1]s/dl/hub -o $HOME/.local/bin/hub.new && chmod +x $HOME/.local/bin/hub.new && mv $HOME/.local/bin/hub.new $HOME/.local/bin/hub
+sudo systemctl kill -s SIGKILL hub-agent 2>/dev/null || true
+sudo systemctl stop hub-agent 2>/dev/null || true
+sudo systemctl reset-failed hub-agent 2>/dev/null || true
+sudo systemd-run --unit=hub-agent --uid=exedev --working-directory=$HOME/work \
+  --setenv=HOME=$HOME --setenv=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv=HUB_URL=%[1]s \
+  %[2]s-p StandardOutput=append:$HOME/agent.log -p StandardError=append:$HOME/agent.log \
+  %[3]s
+echo started
+`, l.hubURL, stdin, strings.Join(args, " "))
+}
+
+func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func (s *Server) pauseWorker(ctx context.Context, w Worker, why string) error {
+	if _, err := s.launcher.exe.run(ctx, "pause "+w.VM); err != nil {
+		return err
+	}
+	s.setWorker(w.ThreadID, "paused", "")
+	s.note(w.ThreadID, "Worker %s paused. %s It wakes up when you reply.", w.VM, why)
+	return nil
+}
+
+// resumeWorker resumes a paused VM and restarts its listener. Restoring a
+// VM from its RAM snapshot can leave running processes' timers stuck, so
+// the listener starts fresh; the OpenCode session itself is on disk.
+func (s *Server) resumeWorker(ctx context.Context, w Worker) error {
+	if w.State == "paused" {
+		if _, err := s.launcher.exe.run(ctx, "resume "+w.VM); err != nil {
+			return err
+		}
+	}
+	out, code, err := s.launcher.exe.ssh(ctx, w.VM, s.launcher.agentUnit(w.ThreadID, w.Model, "", true))
+	if err == nil && code != 0 {
+		err = fmt.Errorf("restarting the listener: exit %d: %s", code, strings.TrimSpace(out))
+	}
+	if err != nil {
+		s.setWorker(w.ThreadID, "running", err.Error())
+		return err
+	}
+	s.setWorker(w.ThreadID, "running", "")
+	s.note(w.ThreadID, "Worker %s resumed.", w.VM)
+	return nil
+}
+
+func (s *Server) deleteWorker(ctx context.Context, w Worker, why string) error {
+	if _, err := s.launcher.exe.run(ctx, "rm "+w.VM); err != nil && !strings.Contains(err.Error(), "not found") {
+		return err
+	}
+	s.setWorker(w.ThreadID, "deleted", "")
+	s.note(w.ThreadID, "Worker %s deleted. %s", w.VM, why)
+	return nil
+}
+
+// wake resumes a paused worker when you write in its thread, so its
+// listener can pick up your message.
+func (s *Server) wake(threadID int64) {
+	if s.launcher == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w, err := s.store.WorkerFor(ctx, threadID)
+	if err != nil || w == nil {
+		return
+	}
+	switch w.State {
+	case "paused":
+		s.note(threadID, "Waking worker %s…", w.VM)
+		if err := s.resumeWorker(ctx, *w); err != nil {
+			s.note(threadID, "Couldn't wake worker %s: %v", w.VM, err)
+		}
+	case "deleted":
+		s.note(threadID, "This thread's worker was deleted, so nobody will see this. Start a new task to continue.")
+	}
+}
+
+// reap pauses quiet workers and deletes long-silent ones. A worker counts as
+// quiet when its agent isn't working (waiting on you, listening, done, or
+// failed) and its thread has had no activity for pauseAfter.
+func (s *Server) reap(ctx context.Context) {
+	l := s.launcher
+	ws, err := s.store.Workers(ctx, "running", "paused", "failed")
+	if err != nil {
+		log.Printf("reap: %v", err)
+		return
+	}
+	for _, w := range ws {
+		quietFor := time.Since(time.UnixMilli(w.ActiveAt))
+		switch {
+		case quietFor > l.deleteAfter:
+			if err := s.deleteWorker(ctx, w, fmt.Sprintf("No activity for %s.", l.deleteAfter)); err != nil {
+				log.Printf("reap delete %s: %v", w.VM, err)
+			}
+		case w.State == "running" && w.ThreadStatus != "running" && quietFor > l.pauseAfter:
+			if err := s.pauseWorker(ctx, w, fmt.Sprintf("Quiet for %s.", l.pauseAfter)); err != nil {
+				log.Printf("reap pause %s: %v", w.VM, err)
+			}
+		}
+	}
+}
+
+func (s *Server) reaper(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			s.reap(rctx)
+			cancel()
+		}
+	}
+}

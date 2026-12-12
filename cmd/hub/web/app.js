@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
-const state = { threads: [], current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false };
+const state = { threads: [], current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false } };
 const coarse = matchMedia("(pointer: coarse)").matches; // phones: Enter makes a newline
 
 // ---------- api ----------
@@ -119,7 +119,7 @@ function renderHome() {
   }
   state.deferHome = false;
   const g = groups(state.threads);
-  const meta = (t) => `<div class="card-meta"><span>🤖 ${agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
+  const meta = (t) => `<div class="card-meta"><span>🤖 ${agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
 
   const needCard = (t) => `
     <div class="card attn" data-thread="${t.id}">
@@ -161,13 +161,27 @@ function renderHome() {
     `<span class="pill st-running"><span class="dot st-running"></span>${g.running.length} running</span>`,
   ].filter(Boolean).join("");
 
-  let html = `<div class="home-head"><h1>🛰️ Agents</h1><div class="stats">${stats}</div><span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" style="margin-left:auto"></span></div>`;
+  let html = `<div class="home-head"><h1>🛰️ Agents</h1><div class="stats">${stats}</div>${state.config.launcher ? `<button class="btn new-task-btn">+ New task</button>` : ""}<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" ${state.config.launcher ? "" : `style="margin-left:auto"`}></span></div>`;
   if (g.needs.length) html += `<div class="section"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
   if (g.idle.length) html += `<div class="section"><h2>Listening for your reply</h2><div class="cards">${g.idle.map(idleCard).join("")}</div></div>`;
   html += `<div class="section"><h2>Running now</h2>${g.running.length ? `<div class="cards">${g.running.map(runCard).join("")}</div>`
     : `<div class="empty-state">Nothing running. Agents appear here when they run <code>hub join</code> or <code>hub agent</code>.</div>`}</div>`;
   if (g.finished.length) html += `<div class="section"><h2>Finished</h2><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></div>`;
   home.innerHTML = html;
+}
+
+// ---------- worker ----------
+const WSTATE = { creating: "Starting", running: "Running", paused: "Paused", deleted: "Deleted", failed: "Failed" };
+function workerStrip(t) {
+  if (!t.worker_vm) return "";
+  const st = t.worker_state;
+  const btns = [];
+  if (st === "running") btns.push(`<button class="wbtn" data-worker="pause">Pause</button>`);
+  if (st === "paused") btns.push(`<button class="wbtn" data-worker="resume">Resume</button>`);
+  if (st === "running") btns.push(`<button class="wbtn" data-worker="resume" title="Restart the agent's listener; use it if a reply isn't being picked up">Restart listener</button>`);
+  if (st !== "deleted" && st !== "creating") btns.push(`<button class="wbtn danger" data-worker="delete">Delete VM</button>`);
+  const term = st === "running" ? `<a class="chip" href="https://${esc(t.worker_vm)}.xterm.exe.xyz/" target="_blank" rel="noopener">⌨ terminal</a>` : "";
+  return `<div class="worker"><span>🖥 ${esc(t.worker_vm)}</span><span class="wstate ${st}">${WSTATE[st] || esc(st)}</span>${term}${btns.join("")}</div>`;
 }
 
 // ---------- thread ----------
@@ -183,12 +197,16 @@ function renderThread() {
       <span title="${fullTime(t.created_at)}">started ${ago(t.created_at)}</span>
       <span>#${t.id}</span>
     </div>
-    ${chips(t.artifacts)}`;
+    ${chips(t.artifacts)}
+    ${workerStrip(t)}`;
 
   // What's going on, in one line, above the conversation.
   const banner = $("#banner");
   const openQ = state.messages.find((m) => m.kind === "ask" && !m.answered);
-  if (openQ) {
+  if (t.worker_state === "creating") {
+    banner.className = "running";
+    banner.innerHTML = `<span class="b-ico"><span class="dot st-running"></span></span><div class="b-txt">Starting a worker VM and setting it up. This takes about a minute.</div>`;
+  } else if (openQ) {
     banner.className = "waiting";
     banner.innerHTML = `<span class="b-ico">⏳</span><div class="b-txt"><strong>Waiting for your answer</strong>${esc(plain(openQ.body).slice(0, 220))}</div>`;
   } else if (t.status === "idle") {
@@ -363,9 +381,62 @@ $("#home").addEventListener("click", (ev) => {
   if (card && !ev.target.closest("a, button, textarea")) location.hash = card.dataset.href;
 });
 
+// Worker controls in the thread header.
+$("#thread-head").addEventListener("click", async (ev) => {
+  const action = ev.target.dataset?.worker;
+  if (!action || !state.current) return;
+  if (action === "delete" && !confirm("Delete this worker VM? The thread stays, but the agent can't be resumed.")) return;
+  ev.target.disabled = true;
+  try {
+    await api(`/api/threads/${state.current}/worker`, { method: "POST", body: JSON.stringify({ action }) });
+    await loadThread(state.current);
+  } catch (e) {
+    alert(`Couldn't ${action} the worker: ${e.message}`);
+    ev.target.disabled = false;
+  }
+});
+
+// New task.
+function openNewTask() {
+  const sel = $("#task-repo");
+  const last = localStorage.getItem("hub.repo") || "";
+  sel.innerHTML = `<option value="">No repository</option>` + (state.config.repos || []).map((r) => `<option ${r === last ? "selected" : ""}>${esc(r)}</option>`).join("");
+  $("#task-model").placeholder = state.config.default_model ? `Default: ${state.config.default_model}` : "Default";
+  $("#task-hint").textContent = `Runs OpenCode on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
+  $("#new-task").showModal();
+  if (!coarse) $("#task-prompt").focus();
+}
+document.addEventListener("click", (ev) => { if (ev.target.closest(".new-task-btn")) openNewTask(); });
+$("#task-cancel").addEventListener("click", () => $("#new-task").close());
+$("#task-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = {
+    repo: $("#task-repo").value, prompt: $("#task-prompt").value.trim(),
+    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(),
+  };
+  if (!body.prompt) return;
+  $("#task-submit").disabled = true;
+  try {
+    const { thread } = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+    localStorage.setItem("hub.repo", body.repo);
+    $("#task-form").reset();
+    $("#new-task").close();
+    location.hash = `#/t/${thread.id}`;
+  } catch (e) {
+    alert("Couldn't start the task: " + e.message);
+  } finally {
+    $("#task-submit").disabled = false;
+  }
+});
+
 $("#search").addEventListener("input", (ev) => { state.filter = ev.target.value; renderSidebar(); });
 window.addEventListener("hashchange", route);
 setInterval(() => { renderSidebar(); if (state.current) renderThread(); else renderHome(); }, 30_000);
 
+api("/api/config").then((c) => {
+  state.config = c;
+  for (const b of document.querySelectorAll("#sidebar .new-task-btn")) b.hidden = !c.launcher;
+  if (!state.current) renderHome();
+}).catch(console.error);
 loadThreads().then(route).catch((e) => { $("#home").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; });
 connect();
