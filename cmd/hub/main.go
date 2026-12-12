@@ -36,6 +36,8 @@ HUMAN / GENERAL COMMANDS
   hub show [THREAD_ID]                   print a thread and its messages
   hub reply MESSAGE_ID TEXT...           answer a question as the human
   hub tell THREAD_ID TEXT...             send a message to an agent as the human
+  hub skill [install]                    print the agent skill, or install it for OpenCode,
+                                         Claude Code, Codex (~/.agents) and Pi
   hub serve [--addr :8000] [--db PATH] [--public-url URL] [--notify-url URL|off]
   hub version
 
@@ -47,8 +49,8 @@ THREAD SELECTION
   directory (the git root if inside a repo).
 
 ENVIRONMENT
-  HUB_URL     hub address (default http://127.0.0.1:8000). From an exe.dev VM
-              with the peer integration: https://hub.int.exe.xyz
+  HUB_URL     hub address. Default: the contents of ~/.config/hub/url, else
+              http://127.0.0.1:8000. From an exe.dev VM: https://hub.int.exe.xyz
   HUB_TOKEN   exe.dev VM token, if reaching the hub's https://<vm>.exe.xyz URL
   HUB_AGENT   default --agent for join
   HUB_THREAD  thread id to use

@@ -71,6 +71,33 @@ go build -o bin/hub ./cmd/hub
 deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service
 ```
 
+## Worker bootstrap
+
+The hub serves a setup script at `https://hub.int.exe.xyz/bootstrap.sh`
+(source: `cmd/hub/assets/bootstrap.sh`). Used as an exe.dev setup script, it
+turns a fresh VM into a worker set up like your own machine:
+
+1. installs the `hub` CLI (downloaded from the hub, so versions always match)
+   and records the hub's address in `~/.config/hub/url`
+2. applies your `dotfiles` with chezmoi through the GitHub integration:
+   OpenCode config, profiles, skills, AGENTS.md
+3. installs the hub skill for OpenCode, Claude Code, Codex and Pi
+4. optionally points your LiteLLM gateway at an exe.dev integration
+   (`LLM_GATEWAY`), since workers aren't on the tailnet
+
+```
+printf '#!/bin/bash\ncurl -fsSL --retry 10 --retry-all-errors https://hub.int.exe.xyz/bootstrap.sh -o /tmp/b.sh && bash /tmp/b.sh\n' |
+  ssh exe.dev new --tag=worker --integration=dotfiles --setup-script=/dev/stdin
+```
+
+The VM exists in about a second and the bootstrap finishes about 20 seconds
+later. Its log is `~/hub-bootstrap.log`; `~/.hub-bootstrap-ok` marks success.
+
+**OpenCode is the default worker agent.** On exe.dev VMs it picks up the
+`llm` integration's models on its own (`exe-p-…/…` model IDs), so a worker
+can run with no keys at all, e.g.
+`opencode run -m exe-p-3-llm-3-llm-6-openai-responses/gpt-5.4-mini "…"`.
+
 ## Roadmap
 
 1. ~~Hub core: threads, CLI, web UI, push notifications~~

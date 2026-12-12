@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,9 @@ import (
 
 //go:embed web
 var webFS embed.FS
+
+//go:embed assets
+var assetsFS embed.FS
 
 const (
 	maxBody    = 64 << 10
@@ -86,6 +90,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/threads/{id}/inbox", s.getInbox)
 	mux.HandleFunc("GET /api/messages/{id}/reply", s.getReply)
 	mux.HandleFunc("GET /api/events", s.events)
+	mux.HandleFunc("GET /bootstrap.sh", s.bootstrap)
+	mux.HandleFunc("GET /dl/hub", s.downloadSelf)
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
@@ -496,4 +502,25 @@ func (s *Server) notifyThread(threadID int64, titleFmt, body string) {
 			log.Printf("notify: %s: %s", resp.Status, b)
 		}
 	}()
+}
+
+// bootstrap serves the worker setup script (see assets/bootstrap.sh).
+func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
+	b, _ := assetsFS.ReadFile("assets/bootstrap.sh")
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(b)
+}
+
+// downloadSelf serves this very binary, so workers get a CLI that matches
+// the server. Workers run linux/amd64, like the hub VM.
+func (s *Server) downloadSelf(w http.ResponseWriter, r *http.Request) {
+	exe, err := os.Executable()
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, exe)
 }

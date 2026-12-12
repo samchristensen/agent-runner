@@ -28,6 +28,24 @@ func asExit(err error, ec *exitCode) bool { return errors.As(err, ec) }
 // exitNoReply is what `hub wait` returns when nothing arrived in time.
 const exitNoReply exitCode = 3
 
+// hubURL is $HUB_URL, else the address in ~/.config/hub/url (written by the
+// worker bootstrap, so agents find the hub from any kind of shell), else
+// localhost.
+func hubURL() string {
+	u := os.Getenv("HUB_URL")
+	if u == "" {
+		if dir, err := os.UserConfigDir(); err == nil {
+			if b, err := os.ReadFile(filepath.Join(dir, "hub", "url")); err == nil {
+				u = strings.TrimSpace(string(b))
+			}
+		}
+	}
+	if u == "" {
+		u = "http://127.0.0.1:8000"
+	}
+	return strings.TrimRight(u, "/")
+}
+
 type client struct {
 	base  string
 	token string
@@ -36,7 +54,7 @@ type client struct {
 
 func newClient(asJSON bool) *client {
 	return &client{
-		base:  strings.TrimRight(env("HUB_URL", "http://127.0.0.1:8000"), "/"),
+		base:  hubURL(),
 		token: os.Getenv("HUB_TOKEN"),
 		json:  asJSON,
 	}
@@ -96,6 +114,8 @@ func runClient(cmd string, args []string) error {
 	c := newClient(o.bools["json"])
 
 	switch cmd {
+	case "skill":
+		return skill(o.args)
 	case "join":
 		return c.join(o)
 	case "say", "ask":
@@ -451,7 +471,7 @@ func stateFile() string {
 		home, _ := os.UserHomeDir()
 		dir = filepath.Join(home, ".local", "state")
 	}
-	sum := sha256.Sum256([]byte(env("HUB_URL", "") + "\x00" + stateKey()))
+	sum := sha256.Sum256([]byte(hubURL() + "\x00" + stateKey()))
 	return filepath.Join(dir, "hub", "threads", hex.EncodeToString(sum[:8]))
 }
 
@@ -520,4 +540,39 @@ func ago(ms float64) string {
 		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+// skill prints the agent skill, or installs it where agents look for skills.
+func skill(args []string) error {
+	b, err := assetsFS.ReadFile("assets/SKILL.md")
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 || args[0] != "install" {
+		os.Stdout.Write(b)
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dirs := []string{
+		".config/opencode/skills", // OpenCode
+		".claude/skills",          // Claude Code (OpenCode reads it too)
+		".agents/skills",          // shared location (Codex and others)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".pi")); err == nil {
+		dirs = append(dirs, ".pi/agent/skills") // Pi
+	}
+	for _, d := range dirs {
+		dst := filepath.Join(home, d, "hub", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, b, 0o644); err != nil {
+			return err
+		}
+		fmt.Println("installed", dst)
+	}
+	return nil
 }
