@@ -90,6 +90,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/threads/{id}/inbox", s.getInbox)
 	mux.HandleFunc("GET /api/messages/{id}/reply", s.getReply)
 	mux.HandleFunc("GET /api/events", s.events)
+	mux.HandleFunc("GET /api/me", s.me)
 	mux.HandleFunc("GET /bootstrap.sh", s.bootstrap)
 	mux.HandleFunc("GET /dl/hub", s.downloadSelf)
 
@@ -120,6 +121,34 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		httpError(w, http.StatusUnauthorized, "unauthorized: reach the hub through exe.dev (https://<vm>.exe.xyz or a peer integration) or from localhost")
 	})
 }
+
+// callerVM names the exe.dev VM a request came from through a peer
+// integration (exe.dev sets the header and strips forgeries), or "".
+// Requests from a VM are held to that VM's own threads and can never speak
+// as the human; browsers, VM tokens, and localhost see everything.
+func callerVM(r *http.Request) string { return r.Header.Get("X-Exedev-Source-Vm") }
+
+// ownThread loads a thread and checks the caller may act on it. It writes
+// the error response itself.
+func (s *Server) ownThread(w http.ResponseWriter, r *http.Request, id int64) (Thread, bool) {
+	t, err := s.store.GetThread(r.Context(), id)
+	if err != nil {
+		storeError(w, err)
+		return t, false
+	}
+	if vm := callerVM(r); vm != "" && t.SourceVM != vm {
+		httpError(w, http.StatusForbidden, fmt.Sprintf("thread %d belongs to another machine; VM %s can only use its own threads", id, vm))
+		return t, false
+	}
+	return t, true
+}
+
+// publicLinks rewrites links an agent copied from inside its VM into ones
+// that open anywhere: the GitHub integration host only works on exe.dev VMs.
+var publicLinks = strings.NewReplacer(
+	"https://github.int.exe.xyz/", "https://github.com/",
+	"http://github.int.exe.xyz/", "https://github.com/",
+)
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -190,7 +219,7 @@ func (s *Server) listThreads(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = defaultMax
 	}
-	ts, err := s.store.ListThreads(r.Context(), r.URL.Query().Get("status"), limit)
+	ts, err := s.store.ListThreads(r.Context(), r.URL.Query().Get("status"), callerVM(r), limit)
 	if err != nil {
 		storeError(w, err)
 		return
@@ -229,9 +258,8 @@ func (s *Server) getThread(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := s.store.GetThread(r.Context(), id)
-	if err != nil {
-		storeError(w, err)
+	t, ok := s.ownThread(w, r, id)
+	if !ok {
 		return
 	}
 	ms, err := s.store.Messages(r.Context(), id)
@@ -266,6 +294,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "author must be agent or human")
 		return
 	}
+	if in.Author == "human" && callerVM(r) != "" {
+		httpError(w, http.StatusForbidden, "agents can't post as the human")
+		return
+	}
 	if in.Kind != "say" && in.Kind != "ask" {
 		httpError(w, http.StatusBadRequest, "kind must be say or ask")
 		return
@@ -274,6 +306,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "body is required")
 		return
 	}
+	if _, ok := s.ownThread(w, r, id); !ok {
+		return
+	}
+	in.Body = publicLinks.Replace(in.Body)
 	m, err := s.store.AddMessage(r.Context(), id, in.Author, in.Kind, in.Body, in.ReplyTo)
 	if err != nil {
 		storeError(w, err)
@@ -302,7 +338,10 @@ func (s *Server) postStatus(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	t, err := s.store.SetStatus(r.Context(), id, in.Status, in.Summary)
+	if _, ok := s.ownThread(w, r, id); !ok {
+		return
+	}
+	t, err := s.store.SetStatus(r.Context(), id, in.Status, publicLinks.Replace(in.Summary))
 	if err != nil {
 		storeError(w, err)
 		return
@@ -313,6 +352,8 @@ func (s *Server) postStatus(w http.ResponseWriter, r *http.Request) {
 		s.notifyThread(id, "✅ %s finished", t.Summary)
 	case "failed":
 		s.notifyThread(id, "❌ %s failed", t.Summary)
+	case "idle":
+		s.notifyThread(id, "💬 %s is waiting for your next message", t.Summary)
 	}
 	writeJSON(w, http.StatusOK, s.withInbox(r, id, map[string]any{"thread": t}))
 }
@@ -337,8 +378,12 @@ func (s *Server) postArtifact(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "kind must be pr or link")
 		return
 	}
+	in.URL = publicLinks.Replace(in.URL)
 	if !strings.HasPrefix(in.URL, "https://") && !strings.HasPrefix(in.URL, "http://") {
 		httpError(w, http.StatusBadRequest, "url must start with http:// or https://")
+		return
+	}
+	if _, ok := s.ownThread(w, r, id); !ok {
 		return
 	}
 	a, err := s.store.AddArtifact(r.Context(), id, in.Kind, in.URL, in.Label)
@@ -384,6 +429,9 @@ func (s *Server) getInbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, ok := s.ownThread(w, r, id); !ok {
+		return
+	}
 	advance := r.URL.Query().Get("peek") != "1"
 	var inbox []Message
 	err := s.waitFor(r.Context(), id, waitParam(r), func() (bool, error) {
@@ -411,6 +459,9 @@ func (s *Server) getReply(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	if _, ok := s.ownThread(w, r, q.ThreadID); !ok {
+		return
+	}
 	var reply *Message
 	err = s.waitFor(r.Context(), q.ThreadID, waitParam(r), func() (bool, error) {
 		var err error
@@ -435,7 +486,26 @@ func (s *Server) getReply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// me tells a machine which threads are its own: an agent on a VM can find
+// its thread without being told.
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	vm := callerVM(r)
+	ts := []Thread{}
+	if vm != "" {
+		var err error
+		if ts, err = s.store.ListThreads(r.Context(), "", vm, 20); err != nil {
+			storeError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vm": vm, "threads": ts})
+}
+
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	if callerVM(r) != "" {
+		httpError(w, http.StatusForbidden, "the event stream is for the web UI")
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		httpError(w, http.StatusInternalServerError, "streaming unsupported")

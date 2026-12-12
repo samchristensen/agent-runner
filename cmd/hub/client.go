@@ -105,9 +105,9 @@ func (c *client) do(method, path string, in any, timeout time.Duration) (map[str
 }
 
 func runClient(cmd string, args []string) error {
-	valued := map[string]string{"thread": "t", "timeout": "", "status": "", "limit": "", "agent": "", "kind": "", "repo": "", "branch": "", "title": "", "wait": ""}
+	valued := map[string]string{"thread": "t", "timeout": "", "status": "", "limit": "", "agent": "", "kind": "", "repo": "", "branch": "", "title": "", "wait": "", "harness": "", "model": "", "session": ""}
 	lenient := map[string]bool{"say": true, "ask": true, "done": true, "fail": true, "status": true, "tell": true, "reply": true, "join": true, "link": true, "pr": true}[cmd]
-	o, err := parseArgs(args, valued, []string{"json"}, lenient)
+	o, err := parseArgs(args, valued, []string{"json", "new", "resume"}, lenient)
 	if err != nil {
 		return err
 	}
@@ -116,6 +116,8 @@ func runClient(cmd string, args []string) error {
 	switch cmd {
 	case "skill":
 		return skill(o.args)
+	case "agent":
+		return c.agent(o)
 	case "join":
 		return c.join(o)
 	case "say", "ask":
@@ -123,7 +125,7 @@ func runClient(cmd string, args []string) error {
 	case "wait":
 		return c.wait(o)
 	case "inbox":
-		id, err := threadID(o)
+		id, err := c.threadID(o)
 		if err != nil {
 			return err
 		}
@@ -148,7 +150,7 @@ func runClient(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		id, err := threadID(o)
+		id, err := c.threadID(o)
 		if err != nil {
 			return err
 		}
@@ -165,7 +167,7 @@ func runClient(cmd string, args []string) error {
 		if len(o.args) == 0 {
 			return fmt.Errorf("usage: hub %s URL [LABEL...]", cmd)
 		}
-		id, err := threadID(o)
+		id, err := c.threadID(o)
 		if err != nil {
 			return err
 		}
@@ -207,7 +209,7 @@ func runClient(cmd string, args []string) error {
 		if len(o.args) > 0 {
 			id, err = strconv.ParseInt(o.args[0], 10, 64)
 		} else {
-			id, err = threadID(o)
+			id, err = c.threadID(o)
 		}
 		if err != nil {
 			return err
@@ -279,6 +281,23 @@ func runClient(cmd string, args []string) error {
 }
 
 func (c *client) join(o parsedArgs) error {
+	// Reuse the thread this task already has (set up by `hub agent`, or an
+	// earlier join here) instead of starting a second one.
+	if !o.bools["new"] {
+		var id int64
+		if v := os.Getenv("HUB_THREAD"); v != "" {
+			id, _ = strconv.ParseInt(v, 10, 64)
+		} else if b, err := os.ReadFile(stateFile()); err == nil {
+			id, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+		}
+		if id != 0 && c.activeThread(id) {
+			saveThread(id)
+			if !c.json {
+				fmt.Printf("already in thread %d; using it (pass --new to start another).\n", id)
+			}
+			return nil
+		}
+	}
 	cwd, _ := os.Getwd()
 	host, _ := os.Hostname()
 	agent := o.get("agent", os.Getenv("HUB_AGENT"))
@@ -314,7 +333,7 @@ func (c *client) post(o parsedArgs, kind string) error {
 	if err != nil {
 		return err
 	}
-	id, err := threadID(o)
+	id, err := c.threadID(o)
 	if err != nil {
 		return err
 	}
@@ -367,7 +386,7 @@ func (c *client) wait(o parsedArgs) error {
 		}
 		return nil
 	}
-	id, err := threadID(o)
+	id, err := c.threadID(o)
 	if err != nil {
 		return err
 	}
@@ -441,20 +460,62 @@ func text(args []string, required bool) (string, error) {
 
 // --- thread selection ---
 
-func threadID(o parsedArgs) (int64, error) {
+// threadID picks the thread a command acts on: -t, $HUB_THREAD, the thread
+// saved for this directory, or (on an exe.dev VM) the VM's only active thread.
+func (c *client) threadID(o parsedArgs) (int64, error) {
 	v := o.get("thread", os.Getenv("HUB_THREAD"))
 	if v == "" {
-		b, err := os.ReadFile(stateFile())
-		if err != nil {
-			return 0, fmt.Errorf("no thread for %s. Run `hub join --agent NAME TITLE...` first, or pass -t ID", stateKey())
+		if b, err := os.ReadFile(stateFile()); err == nil {
+			v = strings.TrimSpace(string(b))
 		}
-		v = strings.TrimSpace(string(b))
+	}
+	if v == "" {
+		if id := c.myActiveThread(); id != 0 {
+			return id, nil
+		}
+		return 0, fmt.Errorf("no thread for %s. Run `hub join --agent NAME TITLE...` first, or pass -t ID", stateKey())
 	}
 	id, err := strconv.ParseInt(strings.TrimPrefix(v, "#"), 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("bad thread id %q", v)
 	}
 	return id, nil
+}
+
+var activeStatuses = map[string]bool{"running": true, "waiting": true, "idle": true}
+
+// myActiveThread asks the hub for this VM's threads and returns the one
+// active thread, if there is exactly one.
+func (c *client) myActiveThread() int64 {
+	q := *c
+	q.json = false
+	out, err := q.do("GET", "/api/me", nil, 15*time.Second)
+	if err != nil {
+		return 0
+	}
+	var found int64
+	for _, t := range list(out["threads"]) {
+		if activeStatuses[str(t["status"])] {
+			if found != 0 {
+				return 0 // ambiguous
+			}
+			found = int64(num(t["id"]))
+		}
+	}
+	return found
+}
+
+// activeThread returns id if that thread exists, is active, and the caller
+// may use it.
+func (c *client) activeThread(id int64) bool {
+	q := *c
+	q.json = false
+	out, err := q.do("GET", fmt.Sprintf("/api/threads/%d", id), nil, 15*time.Second)
+	if err != nil {
+		return false
+	}
+	t, _ := out["thread"].(map[string]any)
+	return activeStatuses[str(t["status"])]
 }
 
 func stateKey() string {

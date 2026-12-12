@@ -34,6 +34,10 @@ hub pr https://github.com/owner/repo/pull/123 "Fix token expiry"
 Post at milestones (plan settled, PR opened, tests green or red), not on
 every step. A good update says what changed and what's next.
 
+Links must open on the human's phone: use public URLs such as
+`https://github.com/owner/repo/commit/<sha>` or `.../pull/<n>`, never the
+`github.int.exe.xyz` integration host (it only works from inside a VM).
+
 ## Asking the human
 
 `hub ask` returns at once with a question id. Then wait for the answer:

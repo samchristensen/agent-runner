@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,8 +15,9 @@ import (
 )
 
 // Thread statuses. "waiting" is set automatically while an agent has an
-// unanswered question.
-var validStatuses = map[string]bool{"running": true, "waiting": true, "done": true, "failed": true}
+// unanswered question; "idle" means the agent's turn ended and its listener
+// (`hub agent`) resumes it when you send a message.
+var validStatuses = map[string]bool{"running": true, "waiting": true, "idle": true, "done": true, "failed": true}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS agents (
@@ -61,28 +63,41 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_at INTEGER NOT NULL,
   UNIQUE(thread_id, url)
 );
-PRAGMA user_version = 1;
 `
+
+// migrations run in order on databases whose user_version is lower than
+// their index+1. Never edit one that has shipped; add a new one.
+var migrations = []string{
+	// 1: the base schema above.
+	``,
+	// 2: each thread remembers the VM that started it, so a VM can be held
+	// to its own threads even if an agent name is reused elsewhere.
+	`ALTER TABLE threads ADD COLUMN source_vm TEXT NOT NULL DEFAULT '';
+	 UPDATE threads SET source_vm = (SELECT source_vm FROM agents WHERE agents.id = threads.agent_id);
+	 CREATE INDEX threads_source_vm ON threads(source_vm);`,
+}
 
 type Store struct{ db *sql.DB }
 
 type Thread struct {
-	ID            int64      `json:"id"`
-	Agent         string     `json:"agent"`
-	AgentKind     string     `json:"agent_kind"`
-	Host          string     `json:"host"`
-	SourceVM      string     `json:"source_vm"`
-	Title         string     `json:"title"`
-	Repo          string     `json:"repo"`
-	Branch        string     `json:"branch"`
-	Cwd           string     `json:"cwd"`
-	Status        string     `json:"status"`
-	Summary       string     `json:"summary"`
-	CreatedAt     int64      `json:"created_at"`
-	UpdatedAt     int64      `json:"updated_at"`
-	OpenQuestions int        `json:"open_questions"`
-	LastMessage   string     `json:"last_message"`
-	Artifacts     []Artifact `json:"artifacts"`
+	ID             int64      `json:"id"`
+	Agent          string     `json:"agent"`
+	AgentKind      string     `json:"agent_kind"`
+	Host           string     `json:"host"`
+	SourceVM       string     `json:"source_vm"`
+	Title          string     `json:"title"`
+	Repo           string     `json:"repo"`
+	Branch         string     `json:"branch"`
+	Cwd            string     `json:"cwd"`
+	Status         string     `json:"status"`
+	Summary        string     `json:"summary"`
+	CreatedAt      int64      `json:"created_at"`
+	UpdatedAt      int64      `json:"updated_at"`
+	OpenQuestions  int        `json:"open_questions"`
+	OpenQuestion   string     `json:"open_question"`    // the oldest unanswered question
+	OpenQuestionID int64      `json:"open_question_id"` // its message id (0 if none)
+	LastMessage    string     `json:"last_message"`
+	Artifacts      []Artifact `json:"artifacts"`
 }
 
 type Message struct {
@@ -133,25 +148,55 @@ func OpenStore(path string) (*Store, error) {
 	// here is a handful of agents and one human.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
-		return nil, fmt.Errorf("migrate: %w", err)
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return nil, err
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		if migrations[i] != "" {
+			if _, err := tx.Exec(migrations[i]); err != nil {
+				tx.Rollback()
+				return nil, fmt.Errorf("migration %d: %w", i+1, err)
+			}
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 	}
 	return &Store{db: db}, nil
 }
 
 const threadCols = `
-  t.id, a.name, a.kind, a.host, a.source_vm, t.title, t.repo, t.branch, t.cwd,
+  t.id, a.name, a.kind, a.host, t.source_vm, t.title, t.repo, t.branch, t.cwd,
   t.status, t.summary, t.created_at, t.updated_at,
   (SELECT COUNT(*) FROM messages q WHERE q.thread_id = t.id AND q.kind = 'ask'
      AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id)),
   COALESCE((SELECT body FROM messages m WHERE m.thread_id = t.id AND m.kind IN ('say','ask')
-     ORDER BY m.id DESC LIMIT 1), '')
+     ORDER BY m.id DESC LIMIT 1), ''),
+  COALESCE((SELECT q.id || char(31) || q.body FROM messages q WHERE q.thread_id = t.id AND q.kind = 'ask'
+     AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id) ORDER BY q.id LIMIT 1), '')
 FROM threads t JOIN agents a ON a.id = t.agent_id`
 
 func scanThread(row interface{ Scan(...any) error }) (Thread, error) {
 	var t Thread
+	var open string
 	err := row.Scan(&t.ID, &t.Agent, &t.AgentKind, &t.Host, &t.SourceVM, &t.Title, &t.Repo,
 		&t.Branch, &t.Cwd, &t.Status, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
-		&t.OpenQuestions, &t.LastMessage)
+		&t.OpenQuestions, &t.LastMessage, &open)
+	if id, body, ok := strings.Cut(open, "\x1f"); ok {
+		t.OpenQuestionID, _ = strconv.ParseInt(id, 10, 64)
+		t.OpenQuestion = body
+	}
 	t.Artifacts = []Artifact{}
 	return t, err
 }
@@ -179,9 +224,9 @@ func (s *Store) CreateThread(ctx context.Context, in JoinInput) (Thread, error) 
 		return Thread{}, err
 	}
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO threads (agent_id, title, repo, branch, cwd, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`,
-		agentID, in.Title, in.Repo, in.Branch, in.Cwd, ts, ts)
+		INSERT INTO threads (agent_id, title, repo, branch, cwd, source_vm, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+		agentID, in.Title, in.Repo, in.Branch, in.Cwd, in.SourceVM, ts, ts)
 	if err != nil {
 		return Thread{}, err
 	}
@@ -196,11 +241,21 @@ func (s *Store) CreateThread(ctx context.Context, in JoinInput) (Thread, error) 
 	return s.GetThread(ctx, id)
 }
 
-func (s *Store) ListThreads(ctx context.Context, status string, limit int) ([]Thread, error) {
+// ListThreads lists threads, newest activity first. sourceVM, if set, limits
+// it to threads started from that VM.
+func (s *Store) ListThreads(ctx context.Context, status, sourceVM string, limit int) ([]Thread, error) {
 	q := `SELECT ` + threadCols
 	args := []any{}
+	where := []string{}
 	if status != "" {
-		q += ` WHERE t.status IN (` + placeholders(strings.Split(status, ","), &args) + `)`
+		where = append(where, `t.status IN (`+placeholders(strings.Split(status, ","), &args)+`)`)
+	}
+	if sourceVM != "" {
+		where = append(where, `t.source_vm = ?`)
+		args = append(args, sourceVM)
+	}
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, " AND ")
 	}
 	q += ` ORDER BY t.updated_at DESC LIMIT ?`
 	args = append(args, limit)
@@ -353,7 +408,7 @@ func (s *Store) AddMessage(ctx context.Context, threadID int64, author, kind, bo
 
 	newStatus := status
 	switch {
-	case kind == "ask" && (status == "running" || status == "waiting"):
+	case kind == "ask" && status != "failed":
 		newStatus = "waiting"
 	case author == "human" && status == "waiting":
 		var open int
@@ -386,7 +441,7 @@ func touchAgent(ctx context.Context, tx *sql.Tx, threadID, ts int64) error {
 
 func (s *Store) SetStatus(ctx context.Context, threadID int64, status, summary string) (Thread, error) {
 	if !validStatuses[status] {
-		return Thread{}, fmt.Errorf("invalid status %q (want running, waiting, done, or failed)", status)
+		return Thread{}, fmt.Errorf("invalid status %q (want running, waiting, idle, done, or failed)", status)
 	}
 	ts := now()
 	tx, err := s.db.BeginTx(ctx, nil)

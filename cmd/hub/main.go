@@ -18,8 +18,18 @@ var version = "dev"
 
 const usage = `hub — a message hub for you and your coding agents
 
+RUNNING AN AGENT (on a worker VM)
+  hub agent [--harness opencode] [--model M] [--title T] PROMPT...|-
+                                  start the agent on a task in a new thread, then keep
+                                  listening: when its turn ends, your next message in
+                                  the hub resumes the same session
+  hub agent --resume -t ID [--session S]
+                                  just listen on an existing thread (S: the agent's
+                                  session to resume; default ses_hubthread<ID>)
+
 AGENT COMMANDS (run inside your working directory)
   hub join --agent NAME [--kind KIND] [TITLE...]   start a thread for this task
+                                  (reuses this directory's active thread; --new forces one)
   hub say TEXT...                 post a progress update
   hub ask TEXT...                 ask the human a question (prints its id, returns at once)
   hub wait [QUESTION_ID]          wait for the answer (or any new message if no id)
@@ -27,7 +37,7 @@ AGENT COMMANDS (run inside your working directory)
   hub inbox                       print new messages from the human, if any
   hub link URL [LABEL...]         attach a link (preview, dashboard, log, ...)
   hub pr URL [LABEL...]           attach a pull request
-  hub status running|waiting|done|failed [SUMMARY...]
+  hub status running|waiting|idle|done|failed [SUMMARY...]
   hub done [SUMMARY...]           mark the thread done
   hub fail [SUMMARY...]           mark the thread failed
 
@@ -46,7 +56,8 @@ new human messages, so check its output.
 
 THREAD SELECTION
   -t/--thread ID, else $HUB_THREAD, else the thread "hub join" saved for this
-  directory (the git root if inside a repo).
+  directory (the git root if inside a repo), else this VM's one active thread.
+  An agent on an exe.dev VM can only use threads started from that VM.
 
 ENVIRONMENT
   HUB_URL     hub address. Default: the contents of ~/.config/hub/url, else

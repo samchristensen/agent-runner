@@ -106,3 +106,52 @@ func TestParseArgs(t *testing.T) {
 		t.Fatalf("got %+v", p)
 	}
 }
+
+func TestVMsAreHeldToTheirOwnThreads(t *testing.T) {
+	ts := newTestServer(t)
+	vm := func(name string) []string { return []string{"X-Exedev-Source-Vm", name} }
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"}, vm("w1")...)
+	mine := int(out["thread"].(map[string]any)["id"].(float64))
+	_, out = call(t, ts, "POST", "/api/threads", map[string]string{"agent": "b"}, vm("w2")...)
+	theirs := int(out["thread"].(map[string]any)["id"].(float64))
+
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", theirs), map[string]string{"body": "x"}, vm("w1")...); code != 403 {
+		t.Fatalf("posting to another VM's thread: %d, want 403", code)
+	}
+	if code, _ := call(t, ts, "GET", fmt.Sprintf("/api/threads/%d", theirs), nil, vm("w1")...); code != 403 {
+		t.Fatalf("reading another VM's thread: %d, want 403", code)
+	}
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", mine), map[string]string{"author": "human", "body": "x"}, vm("w1")...); code != 403 {
+		t.Fatalf("agent posting as human: %d, want 403", code)
+	}
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", mine), map[string]string{"body": "x"}, vm("w1")...); code != 201 {
+		t.Fatalf("posting to own thread: %d, want 201", code)
+	}
+	_, out = call(t, ts, "GET", "/api/threads", nil, vm("w1")...)
+	if n := len(out["threads"].([]any)); n != 1 {
+		t.Fatalf("VM sees %d threads, want 1", n)
+	}
+	_, out = call(t, ts, "GET", "/api/me", nil, vm("w1")...)
+	if out["vm"] != "w1" || len(out["threads"].([]any)) != 1 {
+		t.Fatalf("/api/me = %v", out)
+	}
+	// The human (localhost here) sees everything and can answer anyone.
+	_, out = call(t, ts, "GET", "/api/threads", nil)
+	if n := len(out["threads"].([]any)); n != 2 {
+		t.Fatalf("human sees %d threads, want 2", n)
+	}
+}
+
+func TestIntegrationLinksBecomePublic(t *testing.T) {
+	ts := newTestServer(t)
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"})
+	id := int(out["thread"].(map[string]any)["id"].(float64))
+	_, out = call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/artifacts", id), map[string]string{"kind": "pr", "url": "https://github.int.exe.xyz/o/r/pull/7"})
+	if u := out["artifact"].(map[string]any)["url"]; u != "https://github.com/o/r/pull/7" {
+		t.Fatalf("artifact url = %v", u)
+	}
+	_, out = call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", id), map[string]string{"body": "see https://github.int.exe.xyz/o/r/commit/abc"})
+	if b := out["message"].(map[string]any)["body"]; b != "see https://github.com/o/r/commit/abc" {
+		t.Fatalf("body = %v", b)
+	}
+}
