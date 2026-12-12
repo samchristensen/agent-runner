@@ -1,0 +1,12 @@
+[Unit]
+Description=Forgejo (localhost only; exe.dev reaches it through forge-auth)
+After=network.target
+[Service]
+User=git
+Group=git
+WorkingDirectory=/var/lib/forgejo
+ExecStart=/usr/local/bin/forgejo web --config /etc/forgejo/app.ini
+Environment=USER=git HOME=/home/git FORGEJO_WORK_DIR=/var/lib/forgejo
+Restart=always
+[Install]
+WantedBy=multi-user.target
