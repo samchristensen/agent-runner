@@ -101,6 +101,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/me", s.me)
 	mux.HandleFunc("GET /api/config", s.config)
 	mux.HandleFunc("GET /api/version", s.versionInfo)
+	mux.HandleFunc("GET /api/push/key", s.pushKey)
+	mux.HandleFunc("POST /api/push/subscribe", s.pushSubscribe)
+	mux.HandleFunc("POST /api/push/unsubscribe", s.pushUnsubscribe)
+	mux.HandleFunc("POST /api/push/test", s.pushTest)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
 	mux.HandleFunc("GET /api/vms", s.listVMs)
@@ -697,12 +701,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// notifyThread sends a push notification through exe.dev's notify
-// integration. It never blocks the request.
+// notifyThread tells the human: Web Push to their devices, else exe.dev's
+// notify integration. It never blocks the request.
 func (s *Server) notifyThread(threadID int64, titleFmt, body string) {
-	if s.notifyURL == "" {
-		return
-	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -717,6 +718,14 @@ func (s *Server) notifyThread(threadID int64, titleFmt, body string) {
 		}
 		if len(body) > 1500 {
 			body = body[:1500] + "…"
+		}
+		// Web Push first: it opens the thread. exe.dev's notify (text only)
+		// is the fallback when no device took the push.
+		if s.pushAll(ctx, pushPayload{Title: title, Body: body, ThreadID: threadID, Tag: "thread-" + strconv.FormatInt(threadID, 10), URL: pushURL(threadID)}) > 0 {
+			return
+		}
+		if s.notifyURL == "" {
+			return
 		}
 		if s.publicURL != "" {
 			body = strings.TrimSpace(body + "\n\n" + strings.TrimRight(s.publicURL, "/") + "/#/t/" + strconv.FormatInt(threadID, 10))

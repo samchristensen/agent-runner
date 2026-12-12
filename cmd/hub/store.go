@@ -116,6 +116,18 @@ var migrations = []string{
 	 );
 	 CREATE INDEX attachments_thread ON attachments(thread_id);
 	 CREATE INDEX attachments_message ON attachments(message_id);`,
+	// 6: Web Push: one row per subscribed browser or installed app, and a
+	// small key/value table (holds the VAPID keypair).
+	`CREATE TABLE push_subscriptions (
+	   id         INTEGER PRIMARY KEY,
+	   endpoint   TEXT NOT NULL UNIQUE,
+	   p256dh     TEXT NOT NULL,
+	   auth       TEXT NOT NULL,
+	   user_agent TEXT NOT NULL DEFAULT '',
+	   created_at INTEGER NOT NULL,
+	   last_ok_at INTEGER NOT NULL DEFAULT 0
+	 );
+	 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
 }
 
 // Message kinds. Agents post the first set; you post the second.

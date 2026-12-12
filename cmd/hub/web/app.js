@@ -229,7 +229,7 @@ function renderHome() {
   const conn = `<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" title="Live updates"></span>`;
   const cost = state.config.litellm_url ? `<a class="btn ghost cost-link" href="${esc(state.config.litellm_url)}" target="_blank" rel="noopener" title="LiteLLM: spend and usage">💰 <span>Costs</span> ↗</a>` : "";
 
-  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
+  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${pushButton()}${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
     <div class="tiles">${tiles}</div>`;
   html += `<div class="dash"><div class="dash-main">`;
   if (g.needs.length) html += `<div class="section" id="sec-needs"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
@@ -436,6 +436,67 @@ async function loadThread(id) {
   state.messages = messages;
   renderThread();
 }
+
+// ---------- push notifications ----------
+// The service worker shows pushes and sends us the thread to open on a tap.
+const standalone = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const pushSupported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const b64ToBytes = (b64) => Uint8Array.from(atob(b64.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(b64.length / 4) * 4, "=")), (c) => c.charCodeAt(0));
+let swReg = null;
+if ("serviceWorker" in navigator) {
+  swReg = navigator.serviceWorker.register("sw.js").catch((e) => { console.error("sw", e); return null; });
+  navigator.serviceWorker.addEventListener("message", (ev) => {
+    if (ev.data && ev.data.type === "open") {
+      if (ev.data.hash) location.hash = ev.data.hash; else location.hash = "#/";
+      scheduleRefresh(true);
+    }
+  });
+}
+function pushButton() {
+  const label = { on: "🔔 <span>Alerts on</span>", off: "🔕 <span>Enable alerts</span>", denied: "🔕 <span>Alerts blocked</span>", install: "🔕 <span>Alerts: install app</span>" }[state.push];
+  return label ? `<button class="btn ghost push-btn">${label}</button>` : "";
+}
+async function pushState() {
+  if (!pushSupported) return iOS && !standalone ? "install" : "unsupported";
+  if (Notification.permission === "denied") return "denied";
+  const reg = swReg && await swReg;
+  const sub = reg && await reg.pushManager.getSubscription();
+  return sub && Notification.permission === "granted" ? "on" : "off";
+}
+async function enablePush() {
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Notifications are blocked. Turn them on for hub in Settings.");
+  const reg = await (await swReg) ;
+  if (!reg) throw new Error("The service worker didn't start.");
+  const { publicKey } = await api("/api/push/key");
+  const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(publicKey) });
+  await api("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub.toJSON()) });
+}
+async function disablePush() {
+  const reg = await swReg;
+  const sub = reg && await reg.pushManager.getSubscription();
+  if (!sub) return;
+  await api("/api/push/unsubscribe", { method: "POST", body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => {});
+  await sub.unsubscribe();
+}
+async function refreshPushButtons() {
+  state.push = await pushState();
+  if (!state.current) renderHome(); // the dashboard draws the button from state.push
+  // A renewed subscription needs to reach the hub again.
+  if (state.push === "on") { const reg = await swReg; const sub = await reg.pushManager.getSubscription(); api("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub.toJSON()) }).catch(() => {}); }
+}
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest(".push-btn");
+  if (!b) return;
+  try {
+    if (state.push === "install") alert("On iPhone, notifications only work from the installed app.\n\nIn Safari: Share → Add to Home Screen → Add. Then open hub from the new icon and tap this again.");
+    else if (state.push === "denied") alert("Notifications are blocked for hub. Allow them in iOS Settings → Notifications → hub (or your browser's site settings).");
+    else if (state.push === "on") { if (confirm("Turn off notifications on this device?")) await disablePush(); }
+    else await enablePush();
+  } catch (e) { alert(e.message); }
+  refreshPushButtons();
+});
 
 // ---------- routing ----------
 async function route() {
@@ -703,5 +764,6 @@ api("/api/config").then((c) => {
   renderComposerTools();
   if (!state.current) renderHome();
 }).catch(console.error);
+refreshPushButtons();
 loadThreads().then(route).catch((e) => { $("#home").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; });
 connect();

@@ -27,6 +27,19 @@ hub done "PR #7 open, CI green."
 See [`skill/hub/SKILL.md`](skill/hub/SKILL.md) for the agent-facing guide
 (`hub skill install` puts it where OpenCode, Pi, and others find it).
 
+### Install as an app, and push notifications
+
+On iPhone: open the hub in Safari, Share → **Add to Home Screen**, then open
+it from the new icon. It runs full screen, without Safari's bars or
+rubber-band scrolling. iOS only allows push notifications from the installed
+app. In the installed app, tap **Enable alerts** on the dashboard.
+
+Notifications are Web Push sent by the hub itself (VAPID keys are made on
+first use and kept in the database). Tapping one opens that thread
+(`/#/t/<id>`). If no device is subscribed, the hub falls back to exe.dev's
+notify, which can only carry text. `POST /api/push/test?thread=ID` sends a
+test push.
+
 ### How you talk back
 
 | Path | When it reaches the agent |
