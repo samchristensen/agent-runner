@@ -10,10 +10,13 @@
 #   HUB_URL           hub address               (default https://hub.int.exe.xyz)
 #   DOTFILES_REPO     owner/repo applied with chezmoi through the GitHub
 #                     integration, or "none"    (default samchristensen/dotfiles)
-#   LLM_GATEWAY       replacement base URL for your LiteLLM gateway, e.g. an
-#                     exe.dev integration like https://litellm.int.exe.xyz
+#   LLM_GATEWAY       replacement base URL for your LiteLLM gateway. Default:
+#                     https://litellm.int.exe.xyz when the VM has the
+#                     "litellm" integration attached (it injects the key).
 #   LLM_GATEWAY_FROM  the gateway URL in your dotfiles to replace
 #                     (default https://llm.tail0288b2.ts.net)
+#   WORKER_MODEL      OpenCode default model when the gateway is in use
+#                     (default litellm/claude-sonnet-5-5; "keep" leaves yours)
 #
 # Safe to rerun. Logs to ~/hub-bootstrap.log.
 set -uo pipefail
@@ -22,11 +25,12 @@ HUB_URL="${HUB_URL:-https://hub.int.exe.xyz}"
 DOTFILES_REPO="${DOTFILES_REPO:-samchristensen/dotfiles}"
 LLM_GATEWAY="${LLM_GATEWAY:-}"
 LLM_GATEWAY_FROM="${LLM_GATEWAY_FROM:-https://llm.tail0288b2.ts.net}"
+WORKER_MODEL="${WORKER_MODEL:-litellm/claude-sonnet-5-5}"
 
 # Setup scripts may run as root; everything here belongs to the login user.
 if [ "$(id -u)" = 0 ] && id exedev >/dev/null 2>&1; then
   exec sudo -u exedev -H env HUB_URL="$HUB_URL" DOTFILES_REPO="$DOTFILES_REPO" \
-    LLM_GATEWAY="$LLM_GATEWAY" LLM_GATEWAY_FROM="$LLM_GATEWAY_FROM" bash "$0"
+    LLM_GATEWAY="$LLM_GATEWAY" LLM_GATEWAY_FROM="$LLM_GATEWAY_FROM" WORKER_MODEL="$WORKER_MODEL" bash "$0"
 fi
 
 cd "$HOME"
@@ -78,11 +82,22 @@ fi
 step "hub skill"
 hub skill install || failed+=("hub skill")
 
+if [ -z "$LLM_GATEWAY" ] && curl -fsS --max-time 10 https://reflection.int.exe.xyz/integrations 2>/dev/null |
+    grep -q '"name": *"litellm"'; then
+  LLM_GATEWAY=https://litellm.int.exe.xyz
+fi
+
 if [ -n "$LLM_GATEWAY" ]; then
   step "LLM gateway: $LLM_GATEWAY_FROM -> $LLM_GATEWAY"
   cfg="$HOME/.config/opencode/opencode.jsonc"
   if [ -f "$cfg" ]; then
     sed -i "s#${LLM_GATEWAY_FROM%/}#${LLM_GATEWAY%/}#g" "$cfg"
+    # Your default model may need a login workers don't have (claude-agent);
+    # point the first top-level "model" at the gateway instead.
+    if [ "$WORKER_MODEL" != "keep" ]; then
+      sed -i -E "0,/^  \"model\": *\"[^\"]*\"/s##  \"model\": \"$WORKER_MODEL\"#" "$cfg"
+      echo "default model: $(grep -m1 -E '^  "model"' "$cfg")"
+    fi
   fi
   mkdir -p "$HOME/.config/litellm-media"
   echo "${LLM_GATEWAY%/}" > "$HOME/.config/litellm-media/base_url"

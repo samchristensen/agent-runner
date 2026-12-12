@@ -82,21 +82,36 @@ turns a fresh VM into a worker set up like your own machine:
 2. applies your `dotfiles` with chezmoi through the GitHub integration:
    OpenCode config, profiles, skills, AGENTS.md
 3. installs the hub skill for OpenCode, Claude Code, Codex and Pi
-4. optionally points your LiteLLM gateway at an exe.dev integration
-   (`LLM_GATEWAY`), since workers aren't on the tailnet
+4. points OpenCode (and the litellm-media tools) at your LiteLLM gateway
+   through the `litellm` exe.dev integration, since workers aren't on your
+   tailnet, and makes `litellm/claude-sonnet-5-5` the default model
+   (`WORKER_MODEL` to change it)
 
 ```
 printf '#!/bin/bash\ncurl -fsSL --retry 10 --retry-all-errors https://hub.int.exe.xyz/bootstrap.sh -o /tmp/b.sh && bash /tmp/b.sh\n' |
   ssh exe.dev new --tag=worker --integration=dotfiles --setup-script=/dev/stdin
+# the worker tag brings the litellm integration; dotfiles must be attached for chezmoi
 ```
 
 The VM exists in about a second and the bootstrap finishes about 20 seconds
 later. Its log is `~/hub-bootstrap.log`; `~/.hub-bootstrap-ok` marks success.
 
-**OpenCode is the default worker agent.** On exe.dev VMs it picks up the
-`llm` integration's models on its own (`exe-p-…/…` model IDs), so a worker
-can run with no keys at all, e.g.
-`opencode run -m exe-p-3-llm-3-llm-6-openai-responses/gpt-5.4-mini "…"`.
+**OpenCode is the default worker agent**, and workers use your LiteLLM models.
+
+How workers reach LiteLLM without holding a key:
+
+- LiteLLM has a virtual key **"exe.dev Workers"** (with the same pass-through
+  grants as your machine keys in `litellm-customizations/access.json`).
+- That key lives only in the exe.dev **`litellm`** integration, an
+  HTTP proxy with `--peer` to `https://trout-ocarina.exe.xyz:4000/`, attached
+  to `tag:worker`. exe.dev replaces any `Authorization` header the VM sends
+  with the real key, so the VM's config just carries a placeholder
+  (`LITELLM_API_KEY=injected-by-exe`).
+- Only VMs tagged `worker` get it. Workers' spend shows up under that key
+  in LiteLLM; give it a `max_budget` there to cap it.
+
+exe.dev's own model gateway is also available on every VM (`exe-p-…` model
+IDs in OpenCode, billed to exe.dev credits) as a fallback.
 
 ## Roadmap
 
