@@ -56,7 +56,7 @@ func readBuildInfo() BuildInfo {
 	return b
 }
 
-// String is the one-line form `hub version` prints.
+// String is the one-line form `hub version -v` prints.
 func (b BuildInfo) String() string {
 	s := "hub " + b.Version
 	if b.Commit != "" {

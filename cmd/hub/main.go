@@ -78,8 +78,8 @@ HUMAN / GENERAL COMMANDS
   hub skill [install]                    print the agent skill, or install it for OpenCode,
                                          Claude Code, Codex (~/.agents) and Pi
   hub serve [--addr :8000] [--db PATH] [--public-url URL] [--notify-url URL|off]
-  hub version                            this binary's commit, and the commit the hub is
-                                         running (with its GitHub link)
+  hub version [-v]                       this binary's version; -v: its full commit, and the
+                                         commit the hub is running (with its GitHub link)
 
 TEXT may be "-" to read it from stdin. Every agent command also prints any
 new human messages, so check its output.
@@ -114,7 +114,12 @@ func main() {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	case "version", "--version":
-		err = printVersion()
+		// Exactly "hub <version>": deploy/autodeploy.sh checks new builds with it.
+		if len(rest) > 0 && (rest[0] == "-v" || rest[0] == "--verbose") {
+			err = printVersion()
+		} else {
+			fmt.Println("hub", build.Version)
+		}
 	default:
 		err = runClient(cmd, rest)
 	}

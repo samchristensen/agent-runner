@@ -15,7 +15,7 @@ You are probably running *through* this hub, so:
 - After you push, confirm the deploy (expect 1–3 minutes):
   ```
   curl -s https://hub.int.exe.xyz/healthz      # "ok <short sha of your commit>"
-  hub version                                  # full SHA, commit time, GitHub link
+  hub version -v                               # full SHA, commit time, GitHub link
   ```
   It still shows the old sha after ~5 minutes? Then the deploy failed and was
   rolled back. Say so with `hub blocked`; you can't see the hub VM's logs.

@@ -138,7 +138,7 @@ next attempt is the next push. Workers on this repo can push to `main` (see
 
 ```
 curl -s https://hub.int.exe.xyz/healthz                     # ok <deployed version>
-hub version                                                 # full commit SHA + GitHub link of the running hub
+hub version -v                                              # full commit SHA + GitHub link of the running hub
 ssh sam-agent-hub.exe.xyz journalctl -u hub-autodeploy -n 50
 ssh sam-agent-hub.exe.xyz cat .local/share/hub/autodeploy/last.log
 ssh sam-agent-hub.exe.xyz sudo systemctl disable --now hub-autodeploy.timer   # pause it
