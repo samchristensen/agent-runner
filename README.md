@@ -214,6 +214,14 @@ sent while the VM is paused or a connection drops is never lost.
 | The agent isn't working (waiting on you, listening, done, failed) and the thread has been quiet for `HUB_PAUSE_AFTER` (10m) | VM paused: RAM snapshot to disk, no CPU or memory used |
 | You reply in a paused thread | VM resumed and its listener restarted; the agent picks up your message in seconds |
 | No activity for `HUB_DELETE_AFTER` (72h) | VM deleted; the thread stays |
+| The agent says it's running but hasn't sent an update for `HUB_STALE_AFTER` (2h) | VM paused: the agent most likely died |
+| A `hubw-*` VM exists on exe.dev but no live thread owns it, for `HUB_ORPHAN_AFTER` (30m) | VM deleted (and a worker whose VM vanished is marked deleted) |
+
+The dashboard's **Worker VMs** panel lists what exe.dev actually has (only
+VMs tagged `hub-worker`, all the hub's token can see), with the task each
+belongs to, idle and orphan flags, when the reaper acts next, and
+pause/resume/delete buttons. The **Costs** button opens LiteLLM
+(`HUB_LITELLM_URL`).
 
 You can also pause, resume (restart the listener), or delete a worker from
 the thread header.

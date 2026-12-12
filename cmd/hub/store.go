@@ -704,6 +704,7 @@ type Worker struct {
 	Repo         string
 	Model        string
 	ThreadStatus string
+	ThreadTitle  string
 	ActiveAt     int64 // the thread's last activity
 }
 
@@ -753,7 +754,7 @@ func (s *Store) SetWorkerState(ctx context.Context, threadID int64, state, errMs
 
 func (s *Store) Workers(ctx context.Context, states ...string) ([]Worker, error) {
 	var args []any
-	q := `SELECT w.thread_id, w.vm, w.state, w.harness, w.repo, w.model, t.status, t.updated_at
+	q := `SELECT w.thread_id, w.vm, w.state, w.harness, w.repo, w.model, t.status, t.title, t.updated_at
 	      FROM workers w JOIN threads t ON t.id = w.thread_id`
 	if len(states) > 0 {
 		q += ` WHERE w.state IN (` + placeholders(states, &args) + `)`
@@ -766,7 +767,7 @@ func (s *Store) Workers(ctx context.Context, states ...string) ([]Worker, error)
 	var out []Worker
 	for rows.Next() {
 		var w Worker
-		if err := rows.Scan(&w.ThreadID, &w.VM, &w.State, &w.Harness, &w.Repo, &w.Model, &w.ThreadStatus, &w.ActiveAt); err != nil {
+		if err := rows.Scan(&w.ThreadID, &w.VM, &w.State, &w.Harness, &w.Repo, &w.Model, &w.ThreadStatus, &w.ThreadTitle, &w.ActiveAt); err != nil {
 			return nil, err
 		}
 		out = append(out, w)

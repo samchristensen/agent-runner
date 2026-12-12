@@ -29,6 +29,12 @@ type Launcher struct {
 	vmPrefix       string
 	pauseAfter     time.Duration
 	deleteAfter    time.Duration
+	// A worker whose thread still says "running" but has gone this long
+	// without any update is treated as stuck and paused anyway.
+	staleAfter time.Duration
+	// A hub-named VM no live thread owns is deleted once it's this old.
+	orphanAfter time.Duration
+	vmCache     vmCache
 }
 
 func loadLauncher() (*Launcher, error) {
@@ -65,6 +71,12 @@ func loadLauncher() (*Launcher, error) {
 	if l.deleteAfter, err = time.ParseDuration(env("HUB_DELETE_AFTER", "72h")); err != nil {
 		return nil, fmt.Errorf("HUB_DELETE_AFTER: %w", err)
 	}
+	if l.staleAfter, err = time.ParseDuration(env("HUB_STALE_AFTER", "2h")); err != nil {
+		return nil, fmt.Errorf("HUB_STALE_AFTER: %w", err)
+	}
+	if l.orphanAfter, err = time.ParseDuration(env("HUB_ORPHAN_AFTER", "30m")); err != nil {
+		return nil, fmt.Errorf("HUB_ORPHAN_AFTER: %w", err)
+	}
 	return l, nil
 }
 
@@ -80,7 +92,8 @@ func (l *Launcher) repoList() []string {
 // ---------- HTTP ----------
 
 func (s *Server) config(w http.ResponseWriter, r *http.Request) {
-	cfg := map[string]any{"launcher": s.launcher != nil, "attachments": s.blobs != nil}
+	cfg := map[string]any{"launcher": s.launcher != nil, "attachments": s.blobs != nil,
+		"litellm_url": env("HUB_LITELLM_URL", "https://llm.tail0288b2.ts.net/ui/")}
 	if s.blobs != nil {
 		cfg["max_upload"] = s.blobs.maxUpload
 	}
@@ -91,6 +104,7 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		cfg["default_model"] = l.defaultModel
 		cfg["pause_after"] = l.pauseAfter.String()
 		cfg["delete_after"] = l.deleteAfter.String()
+		cfg["stale_after"] = l.staleAfter.String()
 	}
 	writeJSON(w, http.StatusOK, cfg)
 }
@@ -213,6 +227,9 @@ func (s *Server) note(threadID int64, format string, args ...any) {
 func (s *Server) setWorker(threadID int64, state, errMsg string) {
 	if err := s.store.SetWorkerState(context.Background(), threadID, state, errMsg); err != nil {
 		log.Printf("worker %d: %v", threadID, err)
+	}
+	if s.launcher != nil {
+		s.launcher.forgetVMs()
 	}
 	s.broker.Publish(Event{Type: "thread", ThreadID: threadID})
 }
@@ -393,8 +410,11 @@ func (s *Server) wake(threadID int64) {
 
 // reap pauses quiet workers and deletes long-silent ones. A worker counts as
 // quiet when its agent isn't working (waiting on you, listening, done, or
-// failed) and its thread has had no activity for pauseAfter.
+// failed) and its thread has had no activity for pauseAfter, or when its
+// agent claims to be working but hasn't said anything for staleAfter (it
+// most likely died). Then it cleans up VMs the hub lost track of.
 func (s *Server) reap(ctx context.Context) {
+	defer s.reconcile(ctx)
 	l := s.launcher
 	ws, err := s.store.Workers(ctx, "running", "paused", "failed")
 	if err != nil {
@@ -411,6 +431,10 @@ func (s *Server) reap(ctx context.Context) {
 		case w.State == "running" && w.ThreadStatus != "running" && quietFor > l.pauseAfter:
 			if err := s.pauseWorker(ctx, w, fmt.Sprintf("Quiet for %s.", l.pauseAfter)); err != nil {
 				log.Printf("reap pause %s: %v", w.VM, err)
+			}
+		case w.State == "running" && w.ThreadStatus == "running" && quietFor > l.staleAfter:
+			if err := s.pauseWorker(ctx, w, fmt.Sprintf("Its agent has been marked running with no updates for %s, so it's probably stuck.", l.staleAfter)); err != nil {
+				log.Printf("reap pause stale %s: %v", w.VM, err)
 			}
 		}
 	}

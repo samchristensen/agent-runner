@@ -35,7 +35,7 @@ const (
 // Event is broadcast to the web UI (over SSE) and to long-polling agents
 // whenever something in a thread changes.
 type Event struct {
-	Type      string `json:"type"` // thread | message | artifact
+	Type      string `json:"type"` // thread | message | artifact | vms
 	ThreadID  int64  `json:"thread_id"`
 	MessageID int64  `json:"message_id,omitempty"`
 }
@@ -102,6 +102,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/config", s.config)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
+	mux.HandleFunc("GET /api/vms", s.listVMs)
+	mux.HandleFunc("POST /api/vms/{name}", s.vmAction)
 	mux.HandleFunc("GET /bootstrap.sh", s.bootstrap)
 	mux.HandleFunc("GET /dl/hub", s.downloadSelf)
 

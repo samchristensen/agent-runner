@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
-const state = { threads: [], current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false }, pending: [], planOpen: null };
+const state = { threads: [], vms: { enabled: false, vms: [] }, current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false }, pending: [], planOpen: null };
 const coarse = matchMedia("(pointer: coarse)").matches; // phones: Enter makes a newline
 
 // ---------- api ----------
@@ -205,19 +205,75 @@ function renderHome() {
       <span class="when">${ago(t.updated_at, false)}</span>
     </a>`;
 
-  const stats = [
-    g.needs.length && `<span class="pill st-waiting">${g.needs.length} need you</span>`,
-    g.idle.length && `<span class="pill st-idle">${g.idle.length} listening</span>`,
-    `<span class="pill st-running"><span class="dot st-running"></span>${g.running.length} running</span>`,
-  ].filter(Boolean).join("");
+  const vms = state.vms.vms || [];
+  const vmUp = vms.filter((v) => v.status === "running").length, vmLinger = vms.filter((v) => v.lingering).length;
+  const tile = (n, label, cls, href, sub = "") => `<a class="tile ${cls}" href="${href}"><span class="tile-n">${n}</span><span class="tile-l">${label}</span>${sub ? `<span class="tile-s">${sub}</span>` : ""}</a>`;
+  const tiles = [
+    tile(g.needs.length, "Need you", g.needs.length ? "st-waiting hot" : "st-waiting", "#sec-needs"),
+    tile(g.running.length, "Running", "st-running", "#sec-running"),
+    tile(g.idle.length, "Listening", "st-idle", "#sec-idle"),
+    state.vms.enabled ? tile(vmUp, vmUp === 1 ? "VM up" : "VMs up", vmLinger ? "st-failed hot" : "st-done", "#sec-vms",
+      vmLinger ? `${vmLinger} idle` : vms.length > vmUp ? `${vms.length - vmUp} paused` : "")
+      : tile(g.finished.length, "Finished", "st-done", "#sec-finished"),
+  ].join("");
+  const conn = `<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" title="Live updates"></span>`;
+  const cost = state.config.litellm_url ? `<a class="btn ghost cost-link" href="${esc(state.config.litellm_url)}" target="_blank" rel="noopener" title="LiteLLM: spend and usage">💰 <span>Costs</span> ↗</a>` : "";
 
-  let html = `<div class="home-head"><h1>🛰️ Agents</h1><div class="stats">${stats}</div>${state.config.launcher ? `<button class="btn new-task-btn">+ New task</button>` : ""}<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" ${state.config.launcher ? "" : `style="margin-left:auto"`}></span></div>`;
-  if (g.needs.length) html += `<div class="section"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
-  if (g.idle.length) html += `<div class="section"><h2>Listening for your reply</h2><div class="cards">${g.idle.map(idleCard).join("")}</div></div>`;
-  html += `<div class="section"><h2>Running now</h2>${g.running.length ? `<div class="cards">${g.running.map(runCard).join("")}</div>`
+  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
+    <div class="tiles">${tiles}</div>`;
+  html += `<div class="dash"><div class="dash-main">`;
+  if (g.needs.length) html += `<div class="section" id="sec-needs"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
+  if (g.idle.length) html += `<div class="section" id="sec-idle"><h2>Listening for your reply</h2><div class="cards">${g.idle.map(idleCard).join("")}</div></div>`;
+  html += `<div class="section" id="sec-running"><h2>Running now</h2>${g.running.length ? `<div class="cards">${g.running.map(runCard).join("")}</div>`
     : `<div class="empty-state">Nothing running. Agents appear here when they run <code>hub join</code> or <code>hub agent</code>.</div>`}</div>`;
-  if (g.finished.length) html += `<div class="section"><h2>Finished</h2><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></div>`;
+  if (g.finished.length) html += `<div class="section" id="sec-finished"><h2>Finished</h2><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></div>`;
+  html += `</div>${state.vms.enabled ? `<aside class="dash-side">${vmSection()}</aside>` : ""}</div>`;
   home.innerHTML = html;
+}
+
+// ---------- worker VMs ----------
+const VMSTATUS = { running: "Running", paused: "Paused", stopped: "Stopped", starting: "Starting", creating: "Starting" };
+const mem = (b) => b ? `${Math.round(b / (1 << 30))} GB` : "";
+const until = (ms) => { const d = (ms - Date.now()) / 1000; return d <= 60 ? "within a minute" : `in ${ago(Date.now() - d * 1000, false)}`; };
+function vmSection() {
+  const { vms = [], error, checked_at } = state.vms;
+  const row = (v) => {
+    const btns = [];
+    if (v.status === "running") btns.push(`<button class="wbtn" data-vm="${esc(v.name)}" data-action="pause">Pause</button>`);
+    if (v.status === "paused" && !v.orphan) btns.push(`<button class="wbtn" data-vm="${esc(v.name)}" data-action="resume">Resume</button>`);
+    btns.push(`<button class="wbtn danger" data-vm="${esc(v.name)}" data-action="delete">Delete</button>`);
+    const owner = v.orphan
+      ? `<span class="vm-orphan">No live task${v.thread_id ? ` · was <a href="#/t/${v.thread_id}">#${v.thread_id}</a>` : ""}</span>`
+      : `<a href="#/t/${v.thread_id}" class="vm-thread"><span class="dot st-${v.thread_status}"></span><span class="ell">${esc(v.thread_title || "#" + v.thread_id)}</span></a>`;
+    const facts = [
+      `up ${ago(v.created_at, false)}`,
+      v.active_at && `last activity ${ago(v.active_at)}`,
+      [v.cpus && `${v.cpus} CPU`, mem(v.memory)].filter(Boolean).join(" · "),
+      v.next_action && `<span title="${fullTime(v.next_action_at)}">auto-${v.next_action} ${until(v.next_action_at)}</span>`,
+    ].filter(Boolean).map((f) => `<span>${f}</span>`).join("");
+    return `<div class="vm ${v.lingering ? "linger" : ""}">
+      <div class="vm-top"><span class="vm-name">🖥 ${esc(v.name)}</span><span class="wstate ${v.status}">${VMSTATUS[v.status] || esc(v.status)}</span>${v.lingering ? `<span class="wstate failed" title="Running while nothing is happening">Idle</span>` : ""}
+        ${v.status === "running" ? `<a class="vm-term" href="https://${esc(v.name)}.xterm.exe.xyz/" target="_blank" rel="noopener" title="Terminal">⌨</a>` : ""}</div>
+      <div class="vm-owner">${owner}</div>
+      <div class="card-meta">${facts}</div>
+      <div class="vm-actions">${btns.join("")}</div>
+    </div>`;
+  };
+  const body = error ? `<div class="empty-state">Couldn't list VMs: ${esc(error)}</div>`
+    : vms.length ? `<div class="vms">${vms.map(row).join("")}</div>`
+    : `<div class="empty-state">No worker VMs. Each task gets one; it pauses after ${esc(state.config.pause_after || "10m")} of quiet and is deleted after ${esc(state.config.delete_after || "72h")}.</div>`;
+  return `<div class="section" id="sec-vms"><h2>Worker VMs <span class="muted h2-sub">${checked_at ? `checked ${ago(checked_at)}` : ""}</span><button class="wbtn refresh" data-vm-refresh title="Check exe.dev now">↻</button></h2>${body}</div>`;
+}
+let vmsLoading = null, vmsLast = 0;
+async function loadVMs(fresh = false) {
+  if (vmsLoading) return vmsLoading;
+  if (!fresh && Date.now() - vmsLast < 10_000) return;
+  vmsLast = Date.now();
+  vmsLoading = api(`/api/vms${fresh ? "?fresh=1" : ""}`).then((v) => {
+    state.vms = v;
+    if (!state.current) renderHome();
+  }).catch(console.error).finally(() => { vmsLoading = null; });
+  return vmsLoading;
 }
 
 // ---------- worker ----------
@@ -244,8 +300,8 @@ function renderThread() {
       <span>🤖 <b>${esc(t.agent)}</b></span>
       ${t.repo ? `<span>📦 ${esc(t.repo)}${t.branch ? ` @ ${esc(t.branch)}` : ""}</span>` : ""}
       ${t.host ? `<span>🖥 ${esc(t.host)}</span>` : ""}
-      <span title="${fullTime(t.created_at)}">started ${ago(t.created_at)}</span>
-      <span>#${t.id}</span>
+      <span class="m-hide" title="${fullTime(t.created_at)}">started ${ago(t.created_at)}</span>
+      <span class="m-hide">#${t.id}</span>
     </div>
     ${chips(t.artifacts)}
     ${workerStrip(t)}`;
@@ -378,7 +434,7 @@ async function route() {
   $("#home").hidden = !!id;
   $("#thread").hidden = !id;
   renderSidebar();
-  if (!id) { state.thread = null; renderHome(); return; }
+  if (!id) { state.thread = null; renderHome(); loadVMs(); return; }
   try {
     await loadThread(id);
     if (!coarse) $("#input").focus({ preventScroll: true });
@@ -397,7 +453,7 @@ function scheduleRefresh(threadChanged) {
   refreshTimer = setTimeout(async () => {
     const reloadThread = state.dirtyThread && state.current;
     state.dirtyThread = false;
-    await Promise.all([loadThreads(), reloadThread ? loadThread(state.current) : null]).catch(console.error);
+    await Promise.all([loadThreads(), reloadThread ? loadThread(state.current) : null, state.current ? null : loadVMs()]).catch(console.error);
   }, 150);
 }
 
@@ -551,7 +607,24 @@ $("#home").addEventListener("submit", async (ev) => {
 $("#home").addEventListener("input", (ev) => { if (ev.target.tagName === "TEXTAREA") autoGrow(ev.target); });
 $("#home").addEventListener("keydown", (ev) => { if (ev.target.tagName === "TEXTAREA") submitOnEnter(ev, ev.target.form); });
 $("#home").addEventListener("focusout", () => setTimeout(() => { if (state.deferHome && !state.current) renderHome(); }, 200));
-$("#home").addEventListener("click", (ev) => {
+$("#home").addEventListener("click", async (ev) => {
+  const tile = ev.target.closest("a.tile");
+  if (tile) { ev.preventDefault(); document.querySelector(tile.getAttribute("href"))?.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+  if (ev.target.closest("[data-vm-refresh]")) { loadVMs(true); return; }
+  const vb = ev.target.closest("button[data-vm]");
+  if (vb) {
+    const { vm, action } = vb.dataset;
+    if (action === "delete" && !confirm(`Delete ${vm}? Its disk is gone for good; the thread stays.`)) return;
+    vb.disabled = true;
+    try {
+      await api(`/api/vms/${encodeURIComponent(vm)}`, { method: "POST", body: JSON.stringify({ action }) });
+      await loadVMs(true);
+    } catch (e) {
+      alert(`Couldn't ${action} ${vm}: ${e.message}`);
+      vb.disabled = false;
+    }
+    return;
+  }
   const card = ev.target.closest(".card.clickable");
   if (card && !ev.target.closest("a, button, textarea")) location.hash = card.dataset.href;
 });
@@ -609,11 +682,14 @@ $("#task-form").addEventListener("submit", async (ev) => {
 
 $("#search").addEventListener("input", (ev) => { state.filter = ev.target.value; renderSidebar(); });
 window.addEventListener("hashchange", route);
-setInterval(() => { renderSidebar(); if (state.current) renderThread(); else renderHome(); }, 30_000);
+setInterval(() => { renderSidebar(); if (state.current) renderThread(); else { renderHome(); loadVMs(); } }, 30_000);
 
 api("/api/config").then((c) => {
   state.config = c;
   for (const b of document.querySelectorAll("#sidebar .new-task-btn")) b.hidden = !c.launcher;
+  const cl = $("#side-cost");
+  if (c.litellm_url) { cl.href = c.litellm_url; cl.hidden = false; }
+  if (c.launcher) loadVMs(true);
   renderComposerTools();
   if (!state.current) renderHome();
 }).catch(console.error);
