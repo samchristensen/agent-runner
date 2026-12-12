@@ -20,15 +20,25 @@ import (
 //	           delivered before the agent's next model call; idempotent by id
 //	interrupt  POST /api/session/{id}/interrupt?resume=false
 //	           `opencode run` then exits; we start the next turn ourselves
+//
+// `opencode run` and `opencode api` must reach the same server: with no
+// background service running, `run` starts a private one, which the API
+// can't interrupt. So the service is started first.
 type opencodeDriver struct {
 	o           driverOpts
 	mu          sync.Mutex
 	cmd         *exec.Cmd
+	done        chan struct{} // closed when cmd exits
 	titled      bool
 	interrupted bool
 }
 
 func openOpenCode(o driverOpts) (driver, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "opencode", "service", "start").CombinedOutput(); err != nil {
+		logf("opencode service start: %v: %s (steering and interrupts may not work)", err, strings.TrimSpace(lastLines(string(out), 3)))
+	}
 	return &opencodeDriver{o: o, titled: o.resume}, nil
 }
 
@@ -56,9 +66,11 @@ func (d *opencodeDriver) Turn(ctx context.Context, prompt string, files []string
 			d.mu.Unlock()
 			return err
 		}
-		d.cmd, d.interrupted = cmd, false
+		done := make(chan struct{})
+		d.cmd, d.done, d.interrupted = cmd, done, false
 		d.mu.Unlock()
 		err := cmd.Wait()
+		close(done)
 		d.mu.Lock()
 		d.cmd = nil
 		interrupted := d.interrupted
@@ -103,24 +115,47 @@ func (d *opencodeDriver) Steer(ctx context.Context, id, text string, files []str
 }
 
 func (d *opencodeDriver) Interrupt(ctx context.Context) error {
-	cmd := d.running()
+	d.mu.Lock()
+	cmd, done := d.cmd, d.done
 	if cmd == nil {
+		d.mu.Unlock()
 		return errNotRunning
 	}
-	d.mu.Lock()
 	d.interrupted = true
 	d.mu.Unlock()
 	out, err := d.api(ctx, "post", "/api/session/"+d.o.session+"/interrupt", nil, "resume=false")
 	var r struct {
 		Interrupted bool `json:"interrupted"`
 	}
-	if err == nil && json.Unmarshal(out, &r) == nil && r.Interrupted {
+	ok := err == nil && json.Unmarshal(out, &r) == nil && r.Interrupted
+	if !ok {
+		logf("opencode interrupt API: interrupted=%v err=%v", r.Interrupted, err)
+	}
+	// `opencode run` exits once its session is interrupted. If it doesn't
+	// (nothing interruptible in the service, e.g. it's only waiting for a
+	// background shell job), stop the client: SIGINT, then SIGTERM.
+	wait := func(d time.Duration) bool {
+		select {
+		case <-done:
+			return true
+		case <-time.After(d):
+			return false
+		}
+	}
+	if ok && wait(5*time.Second) {
 		return nil
 	}
-	// Nothing interruptible in the service (for example, the agent is only
-	// waiting for a background shell job): stop the client instead.
-	logf("opencode interrupt API: interrupted=%v err=%v; signalling opencode run", r.Interrupted, err)
-	return cmd.Process.Signal(syscall.SIGINT)
+	logf("opencode run still running after the interrupt; sending SIGINT")
+	cmd.Process.Signal(syscall.SIGINT)
+	if wait(10 * time.Second) {
+		return nil
+	}
+	logf("opencode run ignored SIGINT; sending SIGTERM")
+	cmd.Process.Signal(syscall.SIGTERM)
+	if wait(10 * time.Second) {
+		return nil
+	}
+	return fmt.Errorf("opencode run didn't stop")
 }
 
 func (d *opencodeDriver) Close() error { return nil }
