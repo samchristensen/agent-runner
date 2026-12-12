@@ -80,6 +80,16 @@ function ago(ms, suffix = true) {
   return suffix ? `${v} ago` : v;
 }
 const fullTime = (ms) => new Date(ms).toLocaleString();
+// The commit the hub is running, linked to GitHub (from /api/config "build").
+function buildLink(cls) {
+  const b = state.config.build;
+  if (!b || !b.version) return "";
+  const title = [b.commit && `Commit ${b.commit}`, b.commit_time && `committed ${fullTime(Date.parse(b.commit_time))}`,
+    b.dirty && "built with uncommitted changes", `running since ${fullTime(Date.parse(b.started_at))}`].filter(Boolean).join("\n");
+  const label = `⎇ ${esc(b.version)}`;
+  return b.url ? `<a class="${cls}" href="${esc(b.url)}" target="_blank" rel="noopener" title="${esc(title)}">${label} ↗</a>`
+    : `<span class="${cls}" title="${esc(title)}">${label}</span>`;
+}
 const prNumber = (url) => (url.match(/\/pull\/(\d+)/) || [])[1];
 const STATUS = {
   running: "Running", waiting: "Needs you", idle: "Listening", done: "Done", failed: "Failed",
@@ -228,6 +238,8 @@ function renderHome() {
     : `<div class="empty-state">Nothing running. Agents appear here when they run <code>hub join</code> or <code>hub agent</code>.</div>`}</div>`;
   if (g.finished.length) html += `<div class="section" id="sec-finished"><h2>Finished</h2><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></div>`;
   html += `</div>${state.vms.enabled ? `<aside class="dash-side">${vmSection()}</aside>` : ""}</div>`;
+  const bl = buildLink("build-link");
+  if (bl) html += `<footer class="home-foot">hub ${bl} · deployed ${ago(Date.parse(state.config.build.started_at))}</footer>`;
   home.innerHTML = html;
 }
 
@@ -689,6 +701,7 @@ api("/api/config").then((c) => {
   for (const b of document.querySelectorAll("#sidebar .new-task-btn")) b.hidden = !c.launcher;
   const cl = $("#side-cost");
   if (c.litellm_url) { cl.href = c.litellm_url; cl.hidden = false; }
+  $("#side-version").innerHTML = buildLink("build-link");
   if (c.launcher) loadVMs(true);
   renderComposerTools();
   if (!state.current) renderHome();

@@ -83,7 +83,7 @@ type Server struct {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok "+version+"\n") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok "+build.Version+"\n") })
 	mux.HandleFunc("GET /api/threads", s.listThreads)
 	mux.HandleFunc("POST /api/threads", s.createThread)
 	mux.HandleFunc("GET /api/threads/{id}", s.getThread)
@@ -100,6 +100,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("GET /api/me", s.me)
 	mux.HandleFunc("GET /api/config", s.config)
+	mux.HandleFunc("GET /api/version", s.versionInfo)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
 	mux.HandleFunc("GET /api/vms", s.listVMs)

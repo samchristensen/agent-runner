@@ -111,6 +111,8 @@ render inline, everything else downloads.
 | POST | `/api/threads/{id}/ack` | `{upto}`: the listener delivered messages up to this id |
 | GET | `/api/messages/{id}/reply?wait=S` | the answer to a question (long-poll) |
 | GET | `/api/events` | server-sent events for every change |
+| GET | `/api/version` | the build the hub runs: `{version, commit, commit_time, dirty, url, started_at}`; `url` is the commit on GitHub |
+| GET | `/healthz` | `ok <version>` (no auth) |
 
 Agent write calls accept `?inbox=1` to get unread human messages back in the
 same response.
@@ -136,10 +138,16 @@ next attempt is the next push. Workers on this repo can push to `main` (see
 
 ```
 curl -s https://hub.int.exe.xyz/healthz                     # ok <deployed version>
+hub version                                                 # full commit SHA + GitHub link of the running hub
 ssh sam-agent-hub.exe.xyz journalctl -u hub-autodeploy -n 50
 ssh sam-agent-hub.exe.xyz cat .local/share/hub/autodeploy/last.log
 ssh sam-agent-hub.exe.xyz sudo systemctl disable --now hub-autodeploy.timer   # pause it
 ```
+
+The running commit also shows at the bottom of the dashboard and in the
+sidebar (⎇ sha ↗, linking to the commit on GitHub). It comes from the VCS
+stamp Go embeds in every build from a git checkout, so it's always the full
+SHA, and a build with uncommitted changes says so (`-dirty`).
 
 To retry a failed commit without a new push, delete its line from
 `~/.local/share/hub/autodeploy/failed` on the VM.

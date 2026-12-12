@@ -78,7 +78,8 @@ HUMAN / GENERAL COMMANDS
   hub skill [install]                    print the agent skill, or install it for OpenCode,
                                          Claude Code, Codex (~/.agents) and Pi
   hub serve [--addr :8000] [--db PATH] [--public-url URL] [--notify-url URL|off]
-  hub version
+  hub version                            this binary's commit, and the commit the hub is
+                                         running (with its GitHub link)
 
 TEXT may be "-" to read it from stdin. Every agent command also prints any
 new human messages, so check its output.
@@ -113,7 +114,7 @@ func main() {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	case "version", "--version":
-		fmt.Println("hub", version)
+		err = printVersion()
 	default:
 		err = runClient(cmd, rest)
 	}
@@ -172,7 +173,7 @@ func serve(args []string) error {
 		IdleTimeout:       2 * time.Minute,
 		// No write timeout: SSE and long polls stay open by design.
 	}
-	log.Printf("hub %s listening on %s (db %s)", version, addr, dbPath)
+	log.Printf("%s listening on %s (db %s)", build, addr, dbPath)
 	return srv.ListenAndServe()
 }
 

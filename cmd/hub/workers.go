@@ -93,7 +93,7 @@ func (l *Launcher) repoList() []string {
 
 func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 	cfg := map[string]any{"launcher": s.launcher != nil, "attachments": s.blobs != nil,
-		"litellm_url": env("HUB_LITELLM_URL", "https://llm.tail0288b2.ts.net/ui/")}
+		"litellm_url": env("HUB_LITELLM_URL", "https://llm.tail0288b2.ts.net/ui/"), "build": build}
 	if s.blobs != nil {
 		cfg["max_upload"] = s.blobs.maxUpload
 	}
