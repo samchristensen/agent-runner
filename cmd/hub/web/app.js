@@ -1,6 +1,7 @@
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
+const phone = window.matchMedia("(max-width: 760px)");
 const state = { threads: [], vms: { enabled: false, vms: [] }, current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false }, pending: [], planOpen: null };
 const coarse = matchMedia("(pointer: coarse)").matches; // phones: Enter makes a newline
 
@@ -175,7 +176,7 @@ function renderHome() {
   }
   state.deferHome = false;
   const g = groups(state.threads);
-  const meta = (t) => `<div class="card-meta"><span>🤖 ${HARNESS[t.agent_kind] || agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
+  const meta = (t) => `<div class="card-meta"><span class="m-hide">🤖 ${HARNESS[t.agent_kind] || agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span class="${t.worker_state === "paused" || t.worker_state === "creating" ? "" : "m-hide"}">🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
 
   const needCard = (t) => `
     <div class="card attn" data-thread="${t.id}">
@@ -205,7 +206,7 @@ function renderHome() {
       <div class="card-body">${esc(plain(t.last_message) || (t.now ? "" : "Starting…"))}</div>
       ${t.plan?.length ? `<div class="card-meta"><span>☑ Plan ${planCount(t.plan)}</span></div>` : ""}
       ${chips(t.artifacts)}
-      <div class="card-meta"><span>Started ${ago(t.created_at)}</span></div>
+      <div class="card-meta m-hide"><span>Started ${ago(t.created_at)}</span></div>
     </div>`;
   const finRow = (t) => `
     <a class="frow" href="#/t/${t.id}">
@@ -259,10 +260,10 @@ function vmSection() {
       : `<a href="#/t/${v.thread_id}" class="vm-thread"><span class="dot st-${v.thread_status}"></span><span class="ell">${esc(v.thread_title || "#" + v.thread_id)}</span></a>`;
     const facts = [
       `up ${ago(v.created_at, false)}`,
-      v.active_at && `last activity ${ago(v.active_at)}`,
-      [v.cpus && `${v.cpus} CPU`, mem(v.memory)].filter(Boolean).join(" · "),
+      v.active_at && `<span class="m-hide">last activity ${ago(v.active_at)}</span>`,
+      [v.cpus && `${v.cpus} CPU`, mem(v.memory)].filter(Boolean).join(" · ") && `<span class="m-hide">${[v.cpus && `${v.cpus} CPU`, mem(v.memory)].filter(Boolean).join(" · ")}</span>`,
       v.next_action && `<span title="${fullTime(v.next_action_at)}">auto-${v.next_action} ${until(v.next_action_at)}</span>`,
-    ].filter(Boolean).map((f) => `<span>${f}</span>`).join("");
+    ].filter(Boolean).map((f) => f.startsWith("<span") ? f : `<span>${f}</span>`).join("");
     return `<div class="vm ${v.lingering ? "linger" : ""}">
       <div class="vm-top"><span class="vm-name">🖥 ${esc(v.name)}</span><span class="wstate ${v.status}">${VMSTATUS[v.status] || esc(v.status)}</span>${v.lingering ? `<span class="wstate failed" title="Running while nothing is happening">Idle</span>` : ""}
         ${v.status === "running" ? `<a class="vm-term" href="https://${esc(v.name)}.xterm.exe.xyz/" target="_blank" rel="noopener" title="Terminal">⌨</a>` : ""}</div>
@@ -274,7 +275,9 @@ function vmSection() {
   const body = error ? `<div class="empty-state">Couldn't list VMs: ${esc(error)}</div>`
     : vms.length ? `<div class="vms">${vms.map(row).join("")}</div>`
     : `<div class="empty-state">No worker VMs. Each task gets one; it pauses after ${esc(state.config.pause_after || "10m")} of quiet and is deleted after ${esc(state.config.delete_after || "72h")}.</div>`;
-  return `<div class="section" id="sec-vms"><h2>Worker VMs <span class="muted h2-sub">${checked_at ? `checked ${ago(checked_at)}` : ""}</span><button class="wbtn refresh" data-vm-refresh title="Check exe.dev now">↻</button></h2>${body}</div>`;
+  const open = state.vmsOpen ?? !phone.matches;
+  const n = vms.length;
+  return `<details class="section fold" id="sec-vms" data-fold="vmsOpen" ${open ? "open" : ""}><summary><h2><span class="chev">▸</span> Worker VMs${n ? ` <span class="muted">${n}</span>` : ""} <span class="muted h2-sub">${checked_at ? `checked ${ago(checked_at)}` : ""}</span><button class="wbtn refresh" data-vm-refresh title="Check exe.dev now">↻</button></h2></summary>${body}</details>`;
 }
 let vmsLoading = null, vmsLast = 0;
 async function loadVMs(fresh = false) {
@@ -299,20 +302,23 @@ function workerStrip(t) {
   if (st === "running") btns.push(`<button class="wbtn" data-worker="resume" title="Restart the agent's listener; use it if a reply isn't being picked up">Restart listener</button>`);
   if (st !== "deleted" && st !== "creating") btns.push(`<button class="wbtn danger" data-worker="delete">Delete VM</button>`);
   const term = st === "running" ? `<a class="chip" href="https://${esc(t.worker_vm)}.xterm.exe.xyz/" target="_blank" rel="noopener">⌨ terminal</a>` : "";
-  return `<div class="worker"><span>🖥 ${esc(t.worker_vm)}</span><span class="wstate ${st}">${WSTATE[st] || esc(st)}</span>${term}${btns.join("")}</div>`;
+  const open = state.workerOpen ?? !phone.matches;
+  return `<details class="worker-box" ${open ? "open" : ""}><summary><span class="vmname">🖥 ${esc(t.worker_vm)}</span><span class="wstate ${st}">${WSTATE[st] || esc(st)}</span></summary><div class="worker">${term}${btns.join("")}</div></details>`;
 }
 
 // ---------- thread ----------
 function renderThread() {
   const t = state.thread;
   if (!t) return;
+  const st = t.open_questions ? "waiting" : t.status;
   $("#thread-head").innerHTML = `
-    <div class="th-top"><a class="back" href="#/" aria-label="Back">‹</a><h1>${esc(t.title || "Untitled")}</h1>${pill(t.open_questions ? "waiting" : t.status)}${refreshBtn}</div>
+    <div class="th-top"><a class="back" href="#/" aria-label="Back">‹</a><h1>${esc(t.title || "Untitled")}</h1><span class="d-only">${pill(st)}</span>${refreshBtn}</div>
     <div class="th-meta">
-      <span>🤖 <b>${esc(t.agent)}</b></span>
-      ${t.repo ? `<span>📦 ${esc(t.repo)}${t.branch ? ` @ ${esc(t.branch)}` : ""}</span>` : ""}
-      ${t.host ? `<span>🖥 ${esc(t.host)}</span>` : ""}
-      <span class="m-hide" title="${fullTime(t.created_at)}">started ${ago(t.created_at)}</span>
+      <span class="m-only">${pill(st)}</span>
+      <span class="m-hide">🤖 <b>${esc(t.agent)}</b></span>
+      ${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}${t.branch ? ` @ ${esc(t.branch)}` : ""}</span>` : ""}
+      ${t.host && !t.worker_vm ? `<span>🖥 ${esc(t.host)}</span>` : ""}
+      <span title="${fullTime(t.created_at)}">${ago(t.created_at)}</span>
       <span class="m-hide">#${t.id}</span>
     </div>
     ${chips(t.artifacts)}
@@ -326,7 +332,7 @@ function renderThread() {
     banner.innerHTML = `<span class="b-ico"><span class="dot st-running"></span></span><div class="b-txt">Starting a worker VM and setting it up. This takes about a minute.</div>`;
   } else if (openQ) {
     banner.className = "waiting";
-    banner.innerHTML = `<span class="b-ico">⏳</span><div class="b-txt"><strong>Waiting for your answer</strong>${esc(plain(openQ.body).slice(0, 220))}</div>`;
+    banner.innerHTML = `<span class="b-ico">⏳</span><div class="b-txt"><strong>Waiting for your answer</strong><span class="b-sub">${esc(plain(openQ.body).slice(0, 220))}</span></div>`;
   } else if (t.status === "idle") {
     banner.className = "idle";
     banner.innerHTML = `<span class="b-ico">💬</span><div class="b-txt"><strong>Listening</strong>Its turn ended. Send a message and it picks up where it left off.</div>`;
@@ -515,7 +521,7 @@ document.addEventListener("click", async (ev) => {
 async function route() {
   const m = location.hash.match(/^#\/t\/(\d+)/);
   const id = m ? Number(m[1]) : null;
-  if (id !== state.current) { state.replyTo = null; state.planOpen = null; $("#input").value = ""; autoGrow($("#input")); clearPending(); }
+  if (id !== state.current) { state.workerOpen = undefined; state.replyTo = null; state.planOpen = null; $("#input").value = ""; autoGrow($("#input")); clearPending(); }
   state.current = id;
   $("#home").hidden = !!id;
   $("#thread").hidden = !id;
@@ -696,7 +702,7 @@ $("#home").addEventListener("focusout", () => setTimeout(() => { if (state.defer
 $("#home").addEventListener("click", async (ev) => {
   const tile = ev.target.closest("a.tile");
   if (tile) { ev.preventDefault(); document.querySelector(tile.getAttribute("href"))?.scrollIntoView({ behavior: "smooth", block: "start" }); return; }
-  if (ev.target.closest("[data-vm-refresh]")) { loadVMs(true); return; }
+  if (ev.target.closest("[data-vm-refresh]")) { ev.preventDefault(); loadVMs(true); return; }
   const vb = ev.target.closest("button[data-vm]");
   if (vb) {
     const { vm, action } = vb.dataset;
@@ -714,6 +720,13 @@ $("#home").addEventListener("click", async (ev) => {
   const card = ev.target.closest(".card.clickable");
   if (card && !ev.target.closest("a, button, textarea")) location.hash = card.dataset.href;
 });
+
+// Remember which collapsible panels the user opened.
+document.addEventListener("toggle", (ev) => {
+  const d = ev.target;
+  if (d.dataset?.fold) state[d.dataset.fold] = d.open;
+  else if (d.classList?.contains("worker-box")) state.workerOpen = d.open;
+}, true);
 
 // Worker controls in the thread header.
 $("#thread-head").addEventListener("click", async (ev) => {
