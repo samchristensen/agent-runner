@@ -74,7 +74,12 @@ pre code { background: none; padding: 0; }
 .home-head h1 { margin: 0; font-size: 24px; letter-spacing: -.02em; display: flex; gap: 8px; align-items: center; white-space: nowrap; }
 .head-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 .head-actions .btn { height: 38px; display: inline-flex; align-items: center; gap: 4px; padding: 0 14px; font-size: 14px; white-space: nowrap; }
-.cost-link:hover { text-decoration: none; border-color: var(--accent); color: var(--accent); }
+.menu { position: relative; }
+.menu-btn { width: 38px; height: 38px; border-radius: 10px; }
+.menu-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 210px; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-lg); display: flex; flex-direction: column; }
+.menu-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px; border: none; border-radius: 8px; background: none; color: var(--text); font-size: 14.5px; text-align: left; cursor: pointer; white-space: nowrap; }
+.menu-item:hover { background: var(--surface-2); text-decoration: none; }
+.menu-item i { margin-left: auto; font-style: normal; color: var(--muted); }
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 26px; max-width: 1100px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 12px 16px; display: flex; flex-direction: column; color: var(--text); min-width: 0; position: relative; overflow: hidden; }
 .tile:hover { text-decoration: none; border-color: var(--border-strong); }
@@ -331,7 +336,8 @@ dialog#lightbox img { max-width: 96vw; max-height: 88vh; display: block; border-
   .home-head { gap: 8px; margin-bottom: 12px; }
   .home-head h1 { font-size: 20px; }
   .head-actions .btn { height: 36px; padding: 0 12px; }
-  .cost-link span, .push-btn span { display: none; }
+  .menu-btn { width: 36px; height: 36px; }
+  .home-head h1 { min-width: 0; overflow: hidden; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 20px; }
   .tile { padding: 10px 12px; }
   .tile-n { font-size: 22px; }
@@ -378,7 +384,7 @@ dialog#lightbox img { max-width: 96vw; max-height: 88vh; display: block; border-
 }
 @media (max-width: 380px) {
   .home-head h1 .logo { display: none; }
-  .new-task-btn span { display: none; }
+  .head-actions .new-task-btn { padding: 0 10px; }
 }
 /* Bigger touch targets wherever the pointer is a finger. */
 @media (pointer: coarse) {

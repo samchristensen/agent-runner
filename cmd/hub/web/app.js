@@ -228,9 +228,14 @@ function renderHome() {
       : tile(g.finished.length, "Finished", "st-done", "#sec-finished"),
   ].join("");
   const conn = `<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" title="Live updates"></span>`;
-  const cost = state.config.litellm_url ? `<a class="btn ghost cost-link" href="${esc(state.config.litellm_url)}" target="_blank" rel="noopener" title="LiteLLM: spend and usage">💰 <span>Costs</span> ↗</a>` : "";
+  const menuItems = [
+    `<button type="button" class="menu-item refresh-btn">↻ <span>Refresh</span></button>`,
+    pushButton("menu-item"),
+    state.config.litellm_url ? `<a class="menu-item" href="${esc(state.config.litellm_url)}" target="_blank" rel="noopener">💰 <span>LiteLLM costs</span> <i>↗</i></a>` : "",
+  ].join("");
+  const menu = `<div class="menu"><button type="button" class="icon-btn menu-btn" aria-label="Menu" aria-expanded="${state.menuOpen ? "true" : "false"}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>${state.menuOpen ? `<div class="menu-pop">${menuItems}</div>` : ""}</div>`;
 
-  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${refreshBtn}${pushButton()}${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
+  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}${menu}</div></div>
     <div class="tiles">${tiles}</div>`;
   html += `<div class="dash"><div class="dash-main">`;
   if (g.needs.length) html += `<div class="section" id="sec-needs"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
@@ -443,6 +448,16 @@ async function loadThread(id) {
   renderThread();
 }
 
+// ---------- header menu ----------
+document.addEventListener("click", (ev) => {
+  const inMenu = ev.target.closest(".menu");
+  const toggle = ev.target.closest(".menu-btn");
+  if (!state.menuOpen && !toggle) return;
+  if (inMenu && !toggle && !ev.target.closest(".menu-item")) return;
+  state.menuOpen = toggle ? !state.menuOpen : false;
+  if (!state.current) renderHome();
+});
+
 // ---------- refresh ----------
 // An installed app has no browser reload button: this reloads the page, which
 // also picks up a newly deployed hub.
@@ -471,9 +486,9 @@ if ("serviceWorker" in navigator) {
     }
   });
 }
-function pushButton() {
+function pushButton(cls = "btn ghost") {
   const label = { on: "🔔 <span>Alerts on</span>", off: "🔕 <span>Enable alerts</span>", denied: "🔕 <span>Alerts blocked</span>", install: "🔕 <span>Alerts: install app</span>" }[state.push];
-  return label ? `<button class="btn ghost push-btn">${label}</button>` : "";
+  return label ? `<button type="button" class="${cls} push-btn">${label}</button>` : "";
 }
 async function pushState() {
   if (!pushSupported) return iOS && !standalone ? "install" : "unsupported";
