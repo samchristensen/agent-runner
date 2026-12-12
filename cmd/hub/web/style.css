@@ -37,8 +37,8 @@ pre code { background: none; padding: 0; }
 /* Keep everything below the status bar: content scrolling under it gets the iOS blur/fade overlay, which looks like a shadow on the header. */
 #app { display: grid; grid-template-columns: 300px 1fr; height: 100dvh; padding-top: env(safe-area-inset-top); background: var(--bg); }
 
-/* Solid cap over the status-bar area. iOS tints that area from whatever is under it, which showed up as a soft glow around the header. */
-body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: env(safe-area-inset-top); background: var(--bg); z-index: 50; pointer-events: none; }
+/* iOS 26 blurs the top edge unless a full-width, opaque, pinned element (taller than 10px) sits there; pointer-events:none would make it skip this one. */
+body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: max(env(safe-area-inset-top), 14px); background: var(--bg); z-index: 50; }
 
 /* ---------- sidebar ---------- */
 #sidebar { background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
