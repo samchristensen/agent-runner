@@ -161,7 +161,10 @@ function renderSidebar() {
       <div class="row2">${agentShort(t.agent)} · ${esc(plain(t.open_question || (t.status === "running" && t.now) || t.summary || t.last_message) || t.host)}</div>
     </a>`;
   const sec = (name, xs) => xs.length ? `<div class="group"><span>${name}</span><span>${xs.length}</span></div>${xs.map(item).join("")}` : "";
-  $("#threads").innerHTML = sec("Needs you", g.needs) + sec("Listening", g.idle) + sec("Running", g.running) + sec("Finished", g.finished)
+  // Finished threads stay out of the way until wanted (or searched for).
+  const finOpen = !!f || !!state.sideFinishedOpen || g.finished.some((t) => t.id === state.current);
+  const finished = g.finished.length ? `<details class="sgroup" data-fold="sideFinishedOpen" ${finOpen ? "open" : ""}><summary><span><span class="chev">▸</span>Finished</span><span>${g.finished.length}</span></summary>${g.finished.map(item).join("")}</details>` : "";
+  $("#threads").innerHTML = sec("Needs you", g.needs) + sec("Running", g.running) + sec("Listening", g.idle) + finished
     || `<div class="group"><span>No threads yet</span></div>`;
   const attention = g.needs.length;
   document.title = attention ? `(${attention}) hub` : "hub";
@@ -176,7 +179,7 @@ function renderHome() {
   }
   state.deferHome = false;
   const g = groups(state.threads);
-  const meta = (t) => `<div class="card-meta"><span class="m-hide">🤖 ${HARNESS[t.agent_kind] || agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span class="${t.worker_state === "paused" || t.worker_state === "creating" ? "" : "m-hide"}">🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
+  const meta = (t) => `<div class="card-meta"><span class="m-hide">🤖 ${HARNESS[t.agent_kind] || agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
 
   const needCard = (t) => `
     <div class="card attn" data-thread="${t.id}">
@@ -197,17 +200,20 @@ function renderHome() {
         <textarea rows="1" placeholder="Reply to continue…" enterkeyhint="send"></textarea><button class="btn">Send</button>
       </form>
     </div>`;
-  const runCard = (t) => `
+  const runCard = (t) => {
+    const nextStep = (t.plan || []).find((p) => !p.done);
+    return `
     <div class="card clickable" data-href="#/t/${t.id}">
       <div class="card-top"><span class="dot st-running"></span><span class="card-title">${esc(t.title || "Untitled")}</span></div>
       ${meta(t)}
       ${nowLine(t)}
       ${t.progress ? `<div class="card-progress">${progressBar(t.progress)}<span>${t.progress.done}/${t.progress.total}${t.progress.label ? " " + esc(t.progress.label) : ""}</span></div>` : ""}
       <div class="card-body">${esc(plain(t.last_message) || (t.now ? "" : "Starting…"))}</div>
-      ${t.plan?.length ? `<div class="card-meta"><span>☑ Plan ${planCount(t.plan)}</span></div>` : ""}
+      ${t.plan?.length ? `<div class="card-meta plan-line"><span>☑ Plan ${planCount(t.plan)}</span>${nextStep ? `<span class="ell">▸ ${esc(nextStep.text)}</span>` : `<span class="ell">all steps done</span>`}</div>` : ""}
       ${chips(t.artifacts)}
       <div class="card-meta m-hide"><span>Started ${ago(t.created_at)}</span></div>
     </div>`;
+  };
   const finRow = (t) => `
     <a class="frow" href="#/t/${t.id}">
       <span class="dot st-${t.status}"></span><span class="ft">${esc(t.title || "Untitled")}</span>
@@ -239,10 +245,10 @@ function renderHome() {
     <div class="tiles">${tiles}</div>`;
   html += `<div class="dash"><div class="dash-main">`;
   if (g.needs.length) html += `<div class="section" id="sec-needs"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
-  if (g.idle.length) html += `<div class="section" id="sec-idle"><h2>Listening for your reply</h2><div class="cards">${g.idle.map(idleCard).join("")}</div></div>`;
   html += `<div class="section" id="sec-running"><h2>Running now</h2>${g.running.length ? `<div class="cards">${g.running.map(runCard).join("")}</div>`
     : `<div class="empty-state">Nothing running. Agents appear here when they run <code>hub join</code> or <code>hub agent</code>.</div>`}</div>`;
-  if (g.finished.length) html += `<div class="section" id="sec-finished"><h2>Finished</h2><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></div>`;
+  if (g.idle.length) html += `<div class="section" id="sec-idle"><h2>Listening for your reply</h2><div class="cards">${g.idle.map(idleCard).join("")}</div></div>`;
+  if (g.finished.length) html += `<details class="section fold finished" id="sec-finished" data-fold="finishedOpen" ${state.finishedOpen ? "open" : ""}><summary><h2><span class="chev">▸</span>Finished <span class="muted">${g.finished.length}</span></h2></summary><div class="rows">${g.finished.slice(0, 25).map(finRow).join("")}</div></details>`;
   html += `</div>${state.vms.enabled ? `<aside class="dash-side">${vmSection()}</aside>` : ""}</div>`;
   const bl = buildLink("build-link");
   if (bl) html += `<footer class="home-foot">hub ${bl} · deployed ${ago(Date.parse(state.config.build.started_at))}</footer>`;
@@ -277,12 +283,20 @@ function vmSection() {
       <div class="vm-actions">${btns.join("")}</div>
     </div>`;
   };
-  const body = error ? `<div class="empty-state">Couldn't list VMs: ${esc(error)}</div>`
-    : vms.length ? `<div class="vms">${vms.map(row).join("")}</div>`
-    : `<div class="empty-state">No worker VMs. Each task gets one; it pauses after ${esc(state.config.pause_after || "10m")} of quiet and is deleted after ${esc(state.config.delete_after || "72h")}.</div>`;
-  const open = state.vmsOpen ?? !phone.matches;
-  const n = vms.length;
-  return `<details class="section fold" id="sec-vms" data-fold="vmsOpen" ${open ? "open" : ""}><summary><h2><span class="chev">▸</span> Worker VMs${n ? ` <span class="muted">${n}</span>` : ""} <span class="muted h2-sub">${checked_at ? `checked ${ago(checked_at)}` : ""}</span><button class="wbtn refresh" data-vm-refresh title="Check exe.dev now">↻</button></h2></summary>${body}</details>`;
+  const cards = (xs) => `<div class="vms">${xs.map(row).join("")}</div>`;
+  const isOpen = (v) => v.status === "running" || v.status === "creating" || v.status === "starting";
+  const openVMs = vms.filter(isOpen), parked = vms.filter((v) => !isOpen(v));
+  let body;
+  if (error) body = `<div class="empty-state">Couldn't list VMs: ${esc(error)}</div>`;
+  else if (!vms.length) body = `<div class="empty-state">No worker VMs. Each task gets one; it pauses after ${esc(state.config.pause_after || "10m")} of quiet and is deleted after ${esc(state.config.delete_after || "72h")}.</div>`;
+  else {
+    body = openVMs.length ? cards(openVMs) : `<div class="empty-state">No VM is running right now.</div>`;
+    // Paused and stopped machines stay available, but folded away.
+    if (parked.length) body += `<details class="vm-more" data-fold="vmParkedOpen" ${state.vmParkedOpen ? "open" : ""}><summary><span class="chev">▸</span>${parked.length} paused or stopped</summary>${cards(parked)}</details>`;
+  }
+  const expanded = state.vmsOpen ?? true;
+  const n = openVMs.length;
+  return `<details class="section fold" id="sec-vms" data-fold="vmsOpen" ${expanded ? "open" : ""}><summary><h2><span class="chev">▸</span> Open VMs${n ? ` <span class="muted">${n}</span>` : ""}${parked.length ? `<span class="muted h2-sub">${parked.length} paused</span>` : ""}<button class="wbtn refresh" data-vm-refresh title="Check exe.dev now${checked_at ? ` · checked ${ago(checked_at)}` : ""}">↻</button></h2></summary>${body}</details>`;
 }
 let vmsLoading = null, vmsLast = 0;
 async function loadVMs(fresh = false) {

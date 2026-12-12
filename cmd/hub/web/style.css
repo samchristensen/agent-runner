@@ -34,8 +34,9 @@ code { background: var(--code); padding: 1px 5px; border-radius: 5px; }
 pre { background: var(--code); padding: 10px 12px; border-radius: 10px; overflow-x: auto; margin: 6px 0; }
 pre code { background: none; padding: 0; }
 
-/* Keep everything below the status bar: content scrolling under it gets the iOS blur/fade overlay, which looks like a shadow on the header. */
-#app { display: grid; grid-template-columns: 300px 1fr; height: 100dvh; padding-top: env(safe-area-inset-top); background: var(--bg); }
+/* Keep everything below the status bar: content scrolling under it gets the iOS blur/fade overlay, which looks like a shadow on the header.
+   The padding must also clear the 14px strip below, because an installed iOS app reports a 0 inset: without it the strip covers the top of the page. */
+#app { display: grid; grid-template-columns: 300px 1fr; height: 100dvh; padding-top: max(env(safe-area-inset-top), 14px); background: var(--bg); }
 
 /* iOS 26 blurs the top edge unless a full-width, opaque, pinned element (taller than 10px) sits there. A real element, not a pseudo-element, so hit-testing finds it. */
 #top-cap { position: fixed; top: 0; left: 0; right: 0; height: max(env(safe-area-inset-top), 14px); background: var(--bg); z-index: 1000; }
@@ -52,6 +53,10 @@ pre code { background: none; padding: 0; }
 .search input:focus { border-color: var(--accent); background: var(--surface); }
 #threads { overflow-y: auto; overscroll-behavior: contain; flex: 1; padding: 0 8px 24px; }
 .group { padding: 14px 10px 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); display: flex; justify-content: space-between; }
+details.sgroup > summary { list-style: none; cursor: pointer; padding: 14px 10px 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+details.sgroup > summary::-webkit-details-marker { display: none; }
+details.sgroup > summary .chev { font-size: 10px; margin-right: 4px; }
+details.sgroup[open] > summary .chev { transform: rotate(90deg); }
 .titem { display: block; padding: 9px 10px; border-radius: 10px; color: var(--text); margin-bottom: 2px; }
 .titem:hover { background: var(--surface-2); text-decoration: none; }
 .titem.active { background: var(--accent-soft); }
@@ -105,7 +110,17 @@ pre code { background: none; padding: 0; }
   .dash-side .vms { grid-template-columns: 1fr; }
 }
 /* On phones and tablets the VMs come right after what's running. */
-@media (max-width: 1239px) { .dash { display: flex; flex-direction: column; } .dash-main { display: contents; } #sec-finished { order: 2; } }
+@media (max-width: 1239px) {
+  .dash { display: flex; flex-direction: column; }
+  .dash-main { display: contents; }
+  #sec-needs { order: 1; } #sec-running { order: 2; } .dash-side { order: 3; }
+  #sec-idle { order: 4; } #sec-finished { order: 5; }
+}
+.plan-line .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; color: var(--text-2); }
+details.vm-more { margin-top: 12px; }
+details.vm-more > summary { list-style: none; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 2px 8px; display: flex; gap: 6px; align-items: center; }
+details.vm-more > summary::-webkit-details-marker { display: none; }
+details.vm-more[open] > summary .chev { transform: rotate(90deg); }
 .vms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 12px; }
 .vm { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .vm.linger { border-color: color-mix(in srgb, var(--failed) 40%, var(--border)); }
