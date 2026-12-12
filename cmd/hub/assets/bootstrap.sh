@@ -16,7 +16,7 @@
 #   LLM_GATEWAY_FROM  the gateway URL in your dotfiles to replace
 #                     (default https://llm.tail0288b2.ts.net)
 #   WORKER_MODEL      OpenCode default model when the gateway is in use
-#                     (default litellm/claude-sonnet-5-5; "keep" leaves yours)
+#                     (default litellm/deepseek-v4.1-flash; "keep" leaves yours)
 #   INSTALL_CHROME    install a headless Chrome for "hub screenshot" (default yes)
 #
 # Safe to rerun. Logs to ~/hub-bootstrap.log.
@@ -26,7 +26,7 @@ HUB_URL="${HUB_URL:-https://hub.int.exe.xyz}"
 DOTFILES_REPO="${DOTFILES_REPO:-samchristensen/dotfiles}"
 LLM_GATEWAY="${LLM_GATEWAY:-}"
 LLM_GATEWAY_FROM="${LLM_GATEWAY_FROM:-https://llm.tail0288b2.ts.net}"
-WORKER_MODEL="${WORKER_MODEL:-litellm/claude-sonnet-5-5}"
+WORKER_MODEL="${WORKER_MODEL:-litellm/deepseek-v4.1-flash}"
 INSTALL_CHROME="${INSTALL_CHROME:-yes}"
 
 # Setup scripts may run as root; everything here belongs to the login user.

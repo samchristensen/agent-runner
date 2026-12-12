@@ -197,7 +197,7 @@ turns a fresh VM into a worker set up like your own machine:
 3. installs the hub skill for OpenCode and others
 4. points OpenCode and the litellm-media tools at your LiteLLM gateway through the `litellm` exe.dev
    integration, since workers aren't on your tailnet, and makes
-   `litellm/claude-sonnet-5-5` OpenCode's default model (`WORKER_MODEL` to
+   `litellm/deepseek-v4.1-flash` OpenCode's default model (`WORKER_MODEL` to
    change it)
 5. installs a headless Chrome in the background for `hub screenshot`
 
