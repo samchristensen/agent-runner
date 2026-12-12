@@ -238,6 +238,8 @@ dialog#new-task::backdrop { background: rgba(10, 12, 18, .45); backdrop-filter: 
 .dlg-head h2 { margin: 0; font-size: 18px; }
 .x { background: none; border: none; font-size: 18px; color: var(--muted); cursor: pointer; }
 #task-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+#task-form .hint { font-weight: 400; }
+#task-form [hidden] { display: none; }
 #task-form select, #task-form input, #task-form textarea { font: inherit; font-size: 15px; font-weight: 400; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; outline: none; }
 #task-form textarea { resize: vertical; min-height: 140px; }
 #task-form select:focus, #task-form input:focus, #task-form textarea:focus { border-color: var(--accent); background: var(--surface); }

@@ -22,6 +22,7 @@ type Launcher struct {
 	repos        map[string]string // "owner/repo" -> GitHub integration name
 	hubURL       string            // the hub as seen from workers
 	defaultModel string
+	router       *Router // nil when model routing is off
 	gitName      string
 	gitEmail     string
 	vmPrefix     string
@@ -52,6 +53,9 @@ func loadLauncher() (*Launcher, error) {
 		gitName:      os.Getenv("HUB_GIT_NAME"),
 		gitEmail:     os.Getenv("HUB_GIT_EMAIL"),
 		vmPrefix:     env("HUB_VM_PREFIX", "hubw"),
+	}
+	if l.router, err = loadRouter(l.defaultModel); err != nil {
+		return nil, err
 	}
 	// HUB_REPOS="owner/repo=integration,owner/other=integration2"
 	for _, pair := range strings.Split(os.Getenv("HUB_REPOS"), ",") {
@@ -94,6 +98,10 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 	if l := s.launcher; l != nil {
 		cfg["repos"] = l.repoList()
 		cfg["default_model"] = l.defaultModel
+		if l.router != nil {
+			cfg["routing"] = true
+			cfg["models"] = l.router.models()
+		}
 		cfg["pause_after"] = l.pauseAfter.String()
 		cfg["delete_after"] = l.deleteAfter.String()
 		cfg["stale_after"] = l.staleAfter.String()
@@ -141,9 +149,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if in.Title == "" {
 		in.Title = firstLine(in.Prompt, 80)
 	}
-	if in.Model == "" {
-		in.Model = l.defaultModel
-	}
+	var routed *Decision
+	in.Model, routed = l.resolveModel(r.Context(), in.Model, in.Prompt)
 	suffix := make([]byte, 3)
 	rand.Read(suffix)
 	vm := fmt.Sprintf("%s-%s", l.vmPrefix, hex.EncodeToString(suffix))
@@ -153,8 +160,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
+	if routed != nil && routed.Tier != "" {
+		s.note(t.ID, "Auto-routed to %s (%s, %.0f%% sure, decided by %s).", in.Model, routed.Tier, routed.Confidence*100, routed.Decider)
+	}
 	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt)
-	writeJSON(w, http.StatusCreated, map[string]any{"thread": t})
+	writeJSON(w, http.StatusCreated, map[string]any{"thread": t, "routed": routed})
 }
 
 // workerAction lets you pause, resume, or delete a thread's worker by hand.

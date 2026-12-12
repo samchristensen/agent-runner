@@ -104,6 +104,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/push/unsubscribe", s.pushUnsubscribe)
 	mux.HandleFunc("POST /api/push/test", s.pushTest)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
+	mux.HandleFunc("POST /api/route", s.routeTask)
 	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
 	mux.HandleFunc("GET /api/vms", s.listVMs)
 	mux.HandleFunc("POST /api/vms/{name}", s.vmAction)

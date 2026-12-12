@@ -229,6 +229,15 @@ IDs in OpenCode, billed to exe.dev credits) as a fallback.
 
 ## Tasks and worker VMs
 
+**Model routing.** In the new-task dialog, the Model dropdown defaults to
+**Auto**. A moment after you stop typing, the hub (`POST /api/route`) asks a
+LiteLLM decision model (`jev-1.14`, then `gemini-decision-1`) which tier the
+prompt needs, and maps it to a model: `light` and `standard` use
+`HUB_DEFAULT_MODEL`, `heavy` uses `claude-sonnet-5-5`, `ui` uses
+`gemini-3.8-flash`. A task started with `model: "auto"` is routed on the
+server too. Errors or low confidence use the default. Settings are in
+`deploy/hub.env.example`; routing is off unless the hub has a LiteLLM key.
+
 Start a task from the hub UI (**+ New task**) or from any of your machines:
 
 ```

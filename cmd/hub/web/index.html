@@ -60,9 +60,13 @@
     <label>What should the agent do?
       <textarea id="task-prompt" rows="7" placeholder="Describe the task like you would to a colleague: what to change, how you'll judge it, and whether to open a PR or push to main." required></textarea>
     </label>
+    <label>Model
+      <select id="task-model"></select>
+      <span class="hint" id="task-route" aria-live="polite"></span>
+    </label>
     <details><summary>Options</summary>
       <label>Title <input id="task-title" placeholder="Defaults to the first line"></label>
-      <label>Model <input id="task-model" placeholder="Default"></label>
+      <label id="task-custom-label" hidden>Custom model <input id="task-custom" placeholder="provider/model"></label>
     </details>
     <p class="hint" id="task-hint"></p>
     <div class="dlg-actions"><button type="submit" class="btn" id="task-submit">Start worker</button></div>

@@ -763,25 +763,71 @@ function openNewTask() {
   const sel = $("#task-repo");
   const last = localStorage.getItem("hub.repo") || "";
   sel.innerHTML = `<option value="">No repository</option>` + (state.config.repos || []).map((r) => `<option ${r === last ? "selected" : ""}>${esc(r)}</option>`).join("");
-  $("#task-model").placeholder = state.config.default_model ? `Default: ${state.config.default_model}` : "Default";
+  fillModels();
   $("#task-hint").textContent = `Runs the agent on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
   $("#new-task").showModal();
   if (!coarse) $("#task-prompt").focus();
 }
+// Model picker: "Auto" asks the hub's router (a LiteLLM decision model) which
+// model fits the prompt, once typing pauses. Picking a model by hand turns it off.
+const shortModel = (m) => (m || "").replace(/^litellm\//, "");
+function fillModels() {
+  const c = state.config, sel = $("#task-model");
+  const opts = [];
+  if (c.routing) opts.push(`<option value="auto">Auto (router picks)</option>`);
+  opts.push(`<option value="">Default${c.default_model ? ` (${esc(shortModel(c.default_model))})` : ""}</option>`);
+  for (const m of c.models || []) if (m !== c.default_model) opts.push(`<option value="${esc(m)}">${esc(shortModel(m))}</option>`);
+  opts.push(`<option value="custom">Other…</option>`);
+  sel.innerHTML = opts.join("");
+  sel.value = c.routing ? "auto" : "";
+  onModelChange();
+}
+function onModelChange() {
+  const v = $("#task-model").value;
+  $("#task-custom-label").hidden = v !== "custom";
+  if (v === "custom") $("#task-custom-label").closest("details").open = true;
+  $("#task-route").textContent = "";
+  if (v === "auto") scheduleRoute(0);
+}
+let routeTimer = 0, routeSeq = 0;
+function scheduleRoute(delay = 800) {
+  clearTimeout(routeTimer);
+  const seq = ++routeSeq;
+  if ($("#task-model").value !== "auto") return;
+  const prompt = $("#task-prompt").value.trim();
+  if (prompt.length < 8) { $("#task-route").textContent = "Auto picks a model once you've described the task."; return; }
+  $("#task-route").textContent = "Choosing a model…";
+  routeTimer = setTimeout(async () => {
+    try {
+      const d = await api("/api/route", { method: "POST", body: JSON.stringify({ prompt }) });
+      if (seq !== routeSeq || $("#task-model").value !== "auto") return;
+      $("#task-route").textContent = d.tier
+        ? `Auto → ${shortModel(d.model)} (${d.tier}, ${Math.round(d.confidence * 100)}% sure)`
+        : `Auto → ${shortModel(d.model)} (default: ${d.reason || "no decision"})`;
+    } catch (e) {
+      if (seq === routeSeq) $("#task-route").textContent = "Auto couldn't decide; the default model will be used.";
+    }
+  }, delay);
+}
+$("#task-model").addEventListener("change", onModelChange);
+$("#task-prompt").addEventListener("input", () => scheduleRoute());
 document.addEventListener("click", (ev) => { if (ev.target.closest(".new-task-btn")) openNewTask(); });
 $("#task-cancel").addEventListener("click", () => $("#new-task").close());
 $("#task-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {
     repo: $("#task-repo").value, prompt: $("#task-prompt").value.trim(),
-    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(),
+    title: $("#task-title").value.trim(), model: $("#task-model").value,
   };
+  if (body.model === "custom") body.model = $("#task-custom").value.trim();
   if (!body.prompt) return;
   $("#task-submit").disabled = true;
   try {
     const { thread } = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     localStorage.setItem("hub.repo", body.repo);
     $("#task-form").reset();
+    clearTimeout(routeTimer);
+    onModelChange();
     $("#new-task").close();
     location.hash = `#/t/${thread.id}`;
   } catch (e) {
