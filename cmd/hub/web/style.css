@@ -387,3 +387,8 @@ dialog#lightbox img { max-width: 96vw; max-height: 88vh; display: block; border-
   .choice { padding: 9px 14px; }
   .chip { padding: 4px 11px; }
 }
+
+/* Refresh: the installed app has no browser reload button. */
+.refresh-btn { width: 36px; height: 36px; border-radius: 10px; }
+.refresh-btn.spin svg { animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

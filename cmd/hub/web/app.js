@@ -229,7 +229,7 @@ function renderHome() {
   const conn = `<span id="conn-m" class="conn ${$("#conn").classList.contains("on") ? "on" : ""}" title="Live updates"></span>`;
   const cost = state.config.litellm_url ? `<a class="btn ghost cost-link" href="${esc(state.config.litellm_url)}" target="_blank" rel="noopener" title="LiteLLM: spend and usage">💰 <span>Costs</span> ↗</a>` : "";
 
-  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${pushButton()}${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
+  let html = `<div class="home-head"><h1><span class="logo">🛰️</span> Dashboard</h1>${conn}<div class="head-actions">${refreshBtn}${pushButton()}${cost}${state.config.launcher ? `<button class="btn new-task-btn">+ <span>New task</span></button>` : ""}</div></div>
     <div class="tiles">${tiles}</div>`;
   html += `<div class="dash"><div class="dash-main">`;
   if (g.needs.length) html += `<div class="section" id="sec-needs"><h2>Needs you</h2><div class="cards">${g.needs.map(needCard).join("")}</div></div>`;
@@ -307,7 +307,7 @@ function renderThread() {
   const t = state.thread;
   if (!t) return;
   $("#thread-head").innerHTML = `
-    <div class="th-top"><a class="back" href="#/" aria-label="Back">‹</a><h1>${esc(t.title || "Untitled")}</h1>${pill(t.open_questions ? "waiting" : t.status)}</div>
+    <div class="th-top"><a class="back" href="#/" aria-label="Back">‹</a><h1>${esc(t.title || "Untitled")}</h1>${pill(t.open_questions ? "waiting" : t.status)}${refreshBtn}</div>
     <div class="th-meta">
       <span>🤖 <b>${esc(t.agent)}</b></span>
       ${t.repo ? `<span>📦 ${esc(t.repo)}${t.branch ? ` @ ${esc(t.branch)}` : ""}</span>` : ""}
@@ -437,6 +437,18 @@ async function loadThread(id) {
   renderThread();
 }
 
+// ---------- refresh ----------
+// An installed app has no browser reload button: this reloads the page, which
+// also picks up a newly deployed hub.
+const refreshBtn = `<button type="button" class="icon-btn refresh-btn" aria-label="Refresh" title="Refresh"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-3-6.7"/><path d="M21 3v6h-6"/></svg></button>`;
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest(".refresh-btn");
+  if (!b) return;
+  b.classList.add("spin");
+  try { const reg = await (swReg || Promise.resolve(null)); if (reg) await reg.update(); } catch {}
+  location.reload();
+});
+
 // ---------- push notifications ----------
 // The service worker shows pushes and sends us the thread to open on a tap.
 const standalone = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
@@ -513,7 +525,7 @@ async function route() {
     await loadThread(id);
     if (!coarse) $("#input").focus({ preventScroll: true });
   } catch (e) {
-    $("#thread-head").innerHTML = `<div class="th-top"><a class="back" href="#/">‹</a><h1>${esc(e.message)}</h1></div>`;
+    $("#thread-head").innerHTML = `<div class="th-top"><a class="back" href="#/">‹</a><h1>${esc(e.message)}</h1>${refreshBtn}</div>`;
     $("#messages").innerHTML = "";
     $("#banner").hidden = true;
   }

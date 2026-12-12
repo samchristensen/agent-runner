@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -150,5 +151,20 @@ func TestEventsSendPush(t *testing.T) {
 	case <-hits:
 		t.Fatal("a plain say pushed")
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestUIHasRefreshButton(t *testing.T) {
+	ts := newTestServer(t)
+	for _, f := range []string{"/app.js", "/index.html"} {
+		resp, err := http.Get(ts.URL + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(b), "refresh-btn") {
+			t.Fatalf("%s has no refresh button", f)
+		}
 	}
 }
