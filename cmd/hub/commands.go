@@ -353,6 +353,15 @@ func (c *client) screenshot(o parsedArgs) error {
 		}
 	}
 	browser := findChrome()
+	if browser == "" && chromeInstalling() {
+		fmt.Fprintln(os.Stderr, "hub: headless Chrome is still installing (worker bootstrap); waiting up to 3 minutes…")
+		for i := 0; i < 90 && browser == ""; i++ {
+			time.Sleep(2 * time.Second)
+			if browser = findChrome(); browser != "" && chromeInstalling() {
+				browser = "" // files appear before the download finishes
+			}
+		}
+	}
 	if browser == "" {
 		return errors.New("no headless Chrome found. Install one (npx -y playwright install chromium-headless-shell) or set HUB_CHROME, or take the screenshot another way and use hub attach FILE")
 	}
@@ -424,6 +433,13 @@ func findChrome() string {
 		}
 	}
 	return ""
+}
+
+// chromeInstalling reports whether the worker bootstrap's background
+// Playwright install is still running.
+func chromeInstalling() bool {
+	out, _ := exec.Command("pgrep", "-f", "playwright.* install chromium-headless-shell").Output()
+	return len(strings.TrimSpace(string(out))) > 0
 }
 
 func lastLines(s string, n int) string {
