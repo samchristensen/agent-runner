@@ -74,6 +74,18 @@
   </form>
 </dialog>
 <dialog id="lightbox"><img alt=""><a class="lb-open" target="_blank" rel="noopener">Open original ↗</a></dialog>
+<dialog id="msg-menu">
+  <div class="mm-preview" id="mm-preview"></div>
+  <div id="mm-actions">
+    <button type="button" class="mm-btn" id="mm-copy" data-mm="copy">Copy message</button>
+    <button type="button" class="mm-btn" data-mm="pick">Select text…</button>
+    <button type="button" class="mm-btn mm-cancel" data-mm="close">Cancel</button>
+  </div>
+  <div id="mm-pick-area" hidden>
+    <textarea id="mm-pick" readonly aria-label="Message text"></textarea>
+    <button type="button" class="mm-btn mm-cancel" data-mm="close">Done</button>
+  </div>
+</dialog>
 <script src="app.js"></script>
 </body>
 </html>

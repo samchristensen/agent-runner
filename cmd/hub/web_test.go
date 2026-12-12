@@ -42,6 +42,12 @@ func TestWebAssets(t *testing.T) {
 	}
 
 	js := getStatic(t, ts, "/app.js")
+	// Long-pressing a message opens a menu to copy it.
+	for _, want := range []string{"openMsgMenu", "data-mid=", "navigator.clipboard.writeText", `data-mm="copy"`} {
+		if !strings.Contains(js, want) && !strings.Contains(getStatic(t, ts, "/"), want) {
+			t.Errorf("message copy menu is missing %q", want)
+		}
+	}
 	// Finished threads are collapsed on the dashboard and in the sidebar.
 	for _, want := range []string{`data-fold="finishedOpen"`, `data-fold="sideFinishedOpen"`, "Open VMs"} {
 		if !strings.Contains(js, want) {

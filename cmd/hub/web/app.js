@@ -370,13 +370,13 @@ function renderThread() {
   box.innerHTML = state.messages.map((m) => {
     const when = `<span title="${fullTime(m.created_at)}">${ago(m.created_at)}</span>`;
     if (m.author === "system" || m.kind === "artifact") {
-      return `<div class="event"><span class="body">${md(m.body)}</span> · ${when}</div>`;
+      return `<div class="event" data-mid="${m.id}"><span class="body">${md(m.body)}</span> · ${when}</div>`;
     }
     if (m.kind === "status") {
       const [first, ...rest] = m.body.split("\n\n");
       const st = (first.match(/→ (\w+)/) || [])[1] || "";
       if (rest.length && (st === "done" || st === "failed" || st === "idle")) {
-        return `<div class="event summary"><div class="lbl"><span class="dot st-${st}"></span>${STATUS[st] || st} · ${when}</div><div class="body">${md(rest.join("\n\n"))}</div></div>`;
+        return `<div class="event summary" data-mid="${m.id}"><div class="lbl"><span class="dot st-${st}"></span>${STATUS[st] || st} · ${when}</div><div class="body">${md(rest.join("\n\n"))}</div></div>`;
       }
       return `<div class="event"><span class="dot st-${st}"></span> ${STATUS[st] || esc(first)} · ${when}</div>`;
     }
@@ -390,7 +390,7 @@ function renderThread() {
     const picked = m.data?.choice ? `<div class="picked">✓ ${esc(m.data.label || "choice " + m.data.choice)}</div>` : "";
     const text = m.body === "📎" ? "" : (m.data?.choice && m.body === m.data.label ? "" : md(m.body));
     const content = m.kind === "diff" || m.kind === "log" ? blobHTML(m) : `${quoted}${picked}${text}${attachmentsHTML(m)}${choicesHTML(m)}`;
-    return `<div class="msg ${human ? "human" : "agent"} ${m.kind} ${m.kind === "ask" && !m.answered ? "open" : ""}">
+    return `<div class="msg ${human ? "human" : "agent"} ${m.kind} ${m.kind === "ask" && !m.answered ? "open" : ""}" data-mid="${m.id}">
       <div class="avatar">${human ? "You" : "🤖"}</div>
       <div class="bubble"><div class="head"><b>${human ? "You" : agentShort(t.agent)}</b><span>${label}</span>${when}${btn}</div>
       <div class="body">${content}</div></div></div>`;
@@ -684,6 +684,80 @@ $("#messages").addEventListener("toggle", (ev) => {
   if (!d.matches?.("details.blob")) return;
   if (d.open) { openBlobs.add(d.dataset.blob); loadBlob(d); } else openBlobs.delete(d.dataset.blob);
 }, true);
+
+// Long-press (or right-click) a message for a menu: copy its text, or pick
+// out part of it. The text copied is the message's own Markdown source.
+const MENU_HOLD_MS = 450, MENU_SLOP = 10;
+let holdTimer = null, holdAt = null, menuMsg = null, justHeld = 0;
+
+function openMsgMenu(mid) {
+  const m = state.messages.find((x) => x.id === Number(mid));
+  if (!m || !m.body || m.body === "📎") return;
+  menuMsg = m;
+  const dlg = $("#msg-menu");
+  $("#mm-copy", dlg).textContent = "Copy message";
+  $("#mm-pick-area", dlg).hidden = true;
+  $("#mm-actions", dlg).hidden = false;
+  $("#mm-preview", dlg).textContent = plain(m.body).slice(0, 140);
+  navigator.vibrate?.(12);
+  justHeld = Date.now();
+  if (!dlg.open) dlg.showModal();
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.cssText = "position:fixed;opacity:0;top:0";
+    document.body.append(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch {}
+    ta.remove();
+    return ok;
+  }
+}
+
+function cancelHold() { clearTimeout(holdTimer); holdTimer = null; holdAt = null; }
+
+$("#messages").addEventListener("pointerdown", (ev) => {
+  if (ev.pointerType === "mouse" || ev.button > 0) return; // mouse: right-click instead
+  const el = ev.target.closest("[data-mid]");
+  if (!el || ev.target.closest("a, button, summary, textarea, input, img")) return;
+  holdAt = { x: ev.clientX, y: ev.clientY };
+  holdTimer = setTimeout(() => { holdTimer = null; justHeld = Date.now(); openMsgMenu(el.dataset.mid); }, MENU_HOLD_MS);
+});
+$("#messages").addEventListener("pointermove", (ev) => {
+  if (holdAt && Math.hypot(ev.clientX - holdAt.x, ev.clientY - holdAt.y) > MENU_SLOP) cancelHold();
+});
+for (const t of ["pointerup", "pointercancel", "scroll"]) $("#messages").addEventListener(t, cancelHold, { passive: true });
+$("#messages").addEventListener("contextmenu", (ev) => {
+  const el = ev.target.closest("[data-mid]");
+  if (!el || ev.target.closest("textarea, input")) return;
+  ev.preventDefault();
+  if (Date.now() - justHeld > 600) openMsgMenu(el.dataset.mid);
+});
+// The finger lifting after a long press must not click whatever is under it.
+$("#messages").addEventListener("click", (ev) => { if (Date.now() - justHeld < 600) { ev.preventDefault(); ev.stopPropagation(); } }, true);
+
+$("#msg-menu").addEventListener("click", async (ev) => {
+  const dlg = $("#msg-menu");
+  if (ev.target === dlg) { if (Date.now() - justHeld > 600) dlg.close(); return; } // the backdrop; not the lift of the press that opened it
+  const act = ev.target.closest("[data-mm]")?.dataset.mm;
+  if (!act || !menuMsg) return;
+  if (act === "copy") {
+    const btn = $("#mm-copy", dlg);
+    btn.textContent = (await copyText(menuMsg.body)) ? "Copied ✓" : "Couldn't copy: use Select text";
+    setTimeout(() => dlg.close(), 700);
+  } else if (act === "pick") {
+    $("#mm-actions", dlg).hidden = true;
+    $("#mm-pick-area", dlg).hidden = false;
+    const ta = $("#mm-pick", dlg);
+    ta.value = menuMsg.body;
+    ta.focus(); ta.select();
+  } else if (act === "close") dlg.close();
+});
 
 // Images open full size.
 document.addEventListener("click", (ev) => {
