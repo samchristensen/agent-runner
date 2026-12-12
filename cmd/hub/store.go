@@ -1,0 +1,484 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Thread statuses. "waiting" is set automatically while an agent has an
+// unanswered question.
+var validStatuses = map[string]bool{"running": true, "waiting": true, "done": true, "failed": true}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS agents (
+  id           INTEGER PRIMARY KEY,
+  name         TEXT NOT NULL UNIQUE,
+  kind         TEXT NOT NULL DEFAULT '',
+  host         TEXT NOT NULL DEFAULT '',
+  source_vm    TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS threads (
+  id           INTEGER PRIMARY KEY,
+  agent_id     INTEGER NOT NULL REFERENCES agents(id),
+  title        TEXT NOT NULL DEFAULT '',
+  repo         TEXT NOT NULL DEFAULT '',
+  branch       TEXT NOT NULL DEFAULT '',
+  cwd          TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'running',
+  summary      TEXT NOT NULL DEFAULT '',
+  agent_cursor INTEGER NOT NULL DEFAULT 0, -- last human message the agent has seen
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS threads_updated ON threads(updated_at DESC);
+CREATE TABLE IF NOT EXISTS messages (
+  id         INTEGER PRIMARY KEY,
+  thread_id  INTEGER NOT NULL REFERENCES threads(id),
+  author     TEXT NOT NULL, -- human | agent | system
+  kind       TEXT NOT NULL, -- say | ask | status | artifact
+  body       TEXT NOT NULL,
+  reply_to   INTEGER REFERENCES messages(id),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, id);
+CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to);
+CREATE TABLE IF NOT EXISTS artifacts (
+  id         INTEGER PRIMARY KEY,
+  thread_id  INTEGER NOT NULL REFERENCES threads(id),
+  kind       TEXT NOT NULL, -- pr | link
+  url        TEXT NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE(thread_id, url)
+);
+PRAGMA user_version = 1;
+`
+
+type Store struct{ db *sql.DB }
+
+type Thread struct {
+	ID            int64      `json:"id"`
+	Agent         string     `json:"agent"`
+	AgentKind     string     `json:"agent_kind"`
+	Host          string     `json:"host"`
+	SourceVM      string     `json:"source_vm"`
+	Title         string     `json:"title"`
+	Repo          string     `json:"repo"`
+	Branch        string     `json:"branch"`
+	Cwd           string     `json:"cwd"`
+	Status        string     `json:"status"`
+	Summary       string     `json:"summary"`
+	CreatedAt     int64      `json:"created_at"`
+	UpdatedAt     int64      `json:"updated_at"`
+	OpenQuestions int        `json:"open_questions"`
+	LastMessage   string     `json:"last_message"`
+	Artifacts     []Artifact `json:"artifacts"`
+}
+
+type Message struct {
+	ID        int64  `json:"id"`
+	ThreadID  int64  `json:"thread_id"`
+	Author    string `json:"author"`
+	Kind      string `json:"kind"`
+	Body      string `json:"body"`
+	ReplyTo   *int64 `json:"reply_to,omitempty"`
+	Answered  bool   `json:"answered,omitempty"` // only meaningful for asks
+	CreatedAt int64  `json:"created_at"`
+}
+
+type Artifact struct {
+	ID        int64  `json:"id"`
+	ThreadID  int64  `json:"thread_id"`
+	Kind      string `json:"kind"`
+	URL       string `json:"url"`
+	Label     string `json:"label"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type JoinInput struct {
+	Agent    string `json:"agent"`
+	Kind     string `json:"kind"`
+	Host     string `json:"host"`
+	SourceVM string `json:"-"`
+	Title    string `json:"title"`
+	Repo     string `json:"repo"`
+	Branch   string `json:"branch"`
+	Cwd      string `json:"cwd"`
+}
+
+var ErrNotFound = errors.New("not found")
+
+func now() int64 { return time.Now().UnixMilli() }
+
+func OpenStore(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection serializes writes and sidesteps SQLITE_BUSY; the load
+	// here is a handful of agents and one human.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+const threadCols = `
+  t.id, a.name, a.kind, a.host, a.source_vm, t.title, t.repo, t.branch, t.cwd,
+  t.status, t.summary, t.created_at, t.updated_at,
+  (SELECT COUNT(*) FROM messages q WHERE q.thread_id = t.id AND q.kind = 'ask'
+     AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id)),
+  COALESCE((SELECT body FROM messages m WHERE m.thread_id = t.id AND m.kind IN ('say','ask')
+     ORDER BY m.id DESC LIMIT 1), '')
+FROM threads t JOIN agents a ON a.id = t.agent_id`
+
+func scanThread(row interface{ Scan(...any) error }) (Thread, error) {
+	var t Thread
+	err := row.Scan(&t.ID, &t.Agent, &t.AgentKind, &t.Host, &t.SourceVM, &t.Title, &t.Repo,
+		&t.Branch, &t.Cwd, &t.Status, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
+		&t.OpenQuestions, &t.LastMessage)
+	t.Artifacts = []Artifact{}
+	return t, err
+}
+
+func (s *Store) CreateThread(ctx context.Context, in JoinInput) (Thread, error) {
+	ts := now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer tx.Rollback()
+
+	var agentID int64
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO agents (name, kind, host, source_vm, created_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+		  kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE kind END,
+		  host = CASE WHEN excluded.host != '' THEN excluded.host ELSE host END,
+		  source_vm = CASE WHEN excluded.source_vm != '' THEN excluded.source_vm ELSE source_vm END,
+		  last_seen_at = excluded.last_seen_at
+		RETURNING id`,
+		in.Agent, in.Kind, in.Host, in.SourceVM, ts, ts).Scan(&agentID)
+	if err != nil {
+		return Thread{}, err
+	}
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO threads (agent_id, title, repo, branch, cwd, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`,
+		agentID, in.Title, in.Repo, in.Branch, in.Cwd, ts, ts)
+	if err != nil {
+		return Thread{}, err
+	}
+	id, _ := res.LastInsertId()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO messages (thread_id, author, kind, body, created_at)
+		VALUES (?, 'system', 'status', ?, ?)`, id, in.Agent+" joined", ts); err != nil {
+		return Thread{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Thread{}, err
+	}
+	return s.GetThread(ctx, id)
+}
+
+func (s *Store) ListThreads(ctx context.Context, status string, limit int) ([]Thread, error) {
+	q := `SELECT ` + threadCols
+	args := []any{}
+	if status != "" {
+		q += ` WHERE t.status IN (` + placeholders(strings.Split(status, ","), &args) + `)`
+	}
+	q += ` ORDER BY t.updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Thread{}
+	for rows.Next() {
+		t, err := scanThread(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Attach artifacts in one query so the list can show PR chips.
+	if len(out) > 0 {
+		idx := map[int64]int{}
+		ids := make([]string, len(out))
+		for i, t := range out {
+			idx[t.ID] = i
+			ids[i] = fmt.Sprint(t.ID)
+		}
+		var aargs []any
+		arts, err := s.queryArtifacts(ctx, `WHERE thread_id IN (`+placeholders(ids, &aargs)+`)`, aargs...)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range arts {
+			out[idx[a.ThreadID]].Artifacts = append(out[idx[a.ThreadID]].Artifacts, a)
+		}
+	}
+	return out, nil
+}
+
+func placeholders(vals []string, args *[]any) string {
+	ph := make([]string, len(vals))
+	for i, v := range vals {
+		ph[i] = "?"
+		*args = append(*args, strings.TrimSpace(v))
+	}
+	return strings.Join(ph, ",")
+}
+
+func (s *Store) GetThread(ctx context.Context, id int64) (Thread, error) {
+	t, err := scanThread(s.db.QueryRowContext(ctx, `SELECT `+threadCols+` WHERE t.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	if err != nil {
+		return t, err
+	}
+	t.Artifacts, err = s.queryArtifacts(ctx, `WHERE thread_id = ?`, id)
+	return t, err
+}
+
+func (s *Store) queryArtifacts(ctx context.Context, where string, args ...any) ([]Artifact, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, thread_id, kind, url, label, created_at FROM artifacts `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Artifact{}
+	for rows.Next() {
+		var a Artifact
+		if err := rows.Scan(&a.ID, &a.ThreadID, &a.Kind, &a.URL, &a.Label, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+const msgCols = `m.id, m.thread_id, m.author, m.kind, m.body, m.reply_to, m.created_at,
+  EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id)`
+
+func (s *Store) queryMessages(ctx context.Context, where string, args ...any) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+msgCols+` FROM messages m `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Message{}
+	for rows.Next() {
+		var m Message
+		var reply sql.NullInt64
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.Author, &m.Kind, &m.Body, &reply, &m.CreatedAt, &m.Answered); err != nil {
+			return nil, err
+		}
+		if reply.Valid {
+			m.ReplyTo = &reply.Int64
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Messages(ctx context.Context, threadID int64) ([]Message, error) {
+	return s.queryMessages(ctx, `WHERE m.thread_id = ? ORDER BY m.id`, threadID)
+}
+
+func (s *Store) GetMessage(ctx context.Context, id int64) (Message, error) {
+	ms, err := s.queryMessages(ctx, `WHERE m.id = ?`, id)
+	if err != nil {
+		return Message{}, err
+	}
+	if len(ms) == 0 {
+		return Message{}, ErrNotFound
+	}
+	return ms[0], nil
+}
+
+// AddMessage records a message and keeps the thread's status in step:
+// an agent question moves it to "waiting", and answering the last open
+// question moves it back to "running".
+func (s *Store) AddMessage(ctx context.Context, threadID int64, author, kind, body string, replyTo *int64) (Message, error) {
+	ts := now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, err
+	}
+	defer tx.Rollback()
+
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM threads WHERE id = ?`, threadID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Message{}, ErrNotFound
+		}
+		return Message{}, err
+	}
+	if replyTo != nil {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE id = ? AND thread_id = ?`, *replyTo, threadID).Scan(&n); err != nil {
+			return Message{}, err
+		}
+		if n == 0 {
+			return Message{}, fmt.Errorf("message %d is not in thread %d", *replyTo, threadID)
+		}
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO messages (thread_id, author, kind, body, reply_to, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, threadID, author, kind, body, replyTo, ts)
+	if err != nil {
+		return Message{}, err
+	}
+	id, _ := res.LastInsertId()
+
+	newStatus := status
+	switch {
+	case kind == "ask" && (status == "running" || status == "waiting"):
+		newStatus = "waiting"
+	case author == "human" && status == "waiting":
+		var open int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages q WHERE q.thread_id = ? AND q.kind = 'ask'
+			AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id)`, threadID).Scan(&open); err != nil {
+			return Message{}, err
+		}
+		if open == 0 {
+			newStatus = "running"
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ?, status = ? WHERE id = ?`, ts, newStatus, threadID); err != nil {
+		return Message{}, err
+	}
+	if author == "agent" {
+		if err := touchAgent(ctx, tx, threadID, ts); err != nil {
+			return Message{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, err
+	}
+	return s.GetMessage(ctx, id)
+}
+
+func touchAgent(ctx context.Context, tx *sql.Tx, threadID, ts int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE agents SET last_seen_at = ? WHERE id = (SELECT agent_id FROM threads WHERE id = ?)`, ts, threadID)
+	return err
+}
+
+func (s *Store) SetStatus(ctx context.Context, threadID int64, status, summary string) (Thread, error) {
+	if !validStatuses[status] {
+		return Thread{}, fmt.Errorf("invalid status %q (want running, waiting, done, or failed)", status)
+	}
+	ts := now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE threads SET status = ?, summary = CASE WHEN ? != '' THEN ? ELSE summary END, updated_at = ? WHERE id = ?`,
+		status, summary, summary, ts, threadID)
+	if err != nil {
+		return Thread{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Thread{}, ErrNotFound
+	}
+	body := "status → " + status
+	if summary != "" {
+		body += "\n\n" + summary
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO messages (thread_id, author, kind, body, created_at) VALUES (?, 'agent', 'status', ?, ?)`,
+		threadID, body, ts); err != nil {
+		return Thread{}, err
+	}
+	if err := touchAgent(ctx, tx, threadID, ts); err != nil {
+		return Thread{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Thread{}, err
+	}
+	return s.GetThread(ctx, threadID)
+}
+
+func (s *Store) AddArtifact(ctx context.Context, threadID int64, kind, url, label string) (Artifact, error) {
+	ts := now()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Artifact{}, err
+	}
+	defer tx.Rollback()
+	var a Artifact
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO artifacts (thread_id, kind, url, label, created_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(thread_id, url) DO UPDATE SET kind = excluded.kind,
+		  label = CASE WHEN excluded.label != '' THEN excluded.label ELSE label END
+		RETURNING id, thread_id, kind, url, label, created_at`,
+		threadID, kind, url, label, ts).Scan(&a.ID, &a.ThreadID, &a.Kind, &a.URL, &a.Label, &a.CreatedAt)
+	if err != nil {
+		if strings.Contains(err.Error(), "FOREIGN KEY") {
+			return a, ErrNotFound
+		}
+		return a, err
+	}
+	body := kind + ": " + url
+	if label != "" {
+		body = kind + ": [" + label + "](" + url + ")"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO messages (thread_id, author, kind, body, created_at) VALUES (?, 'agent', 'artifact', ?, ?)`,
+		threadID, body, ts); err != nil {
+		return a, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE threads SET updated_at = ? WHERE id = ?`, ts, threadID); err != nil {
+		return a, err
+	}
+	if err := touchAgent(ctx, tx, threadID, ts); err != nil {
+		return a, err
+	}
+	return a, tx.Commit()
+}
+
+// Inbox returns human messages the agent hasn't seen yet. With advance, it
+// also marks them seen.
+func (s *Store) Inbox(ctx context.Context, threadID int64, advance bool) ([]Message, error) {
+	var cursor int64
+	if err := s.db.QueryRowContext(ctx, `SELECT agent_cursor FROM threads WHERE id = ?`, threadID).Scan(&cursor); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	ms, err := s.queryMessages(ctx, `WHERE m.thread_id = ? AND m.author = 'human' AND m.id > ? ORDER BY m.id`, threadID, cursor)
+	if err != nil || len(ms) == 0 || !advance {
+		return ms, err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE threads SET agent_cursor = MAX(agent_cursor, ?) WHERE id = ?`, ms[len(ms)-1].ID, threadID)
+	return ms, err
+}
+
+// Reply returns the first reply to a message, or nil if there is none yet.
+func (s *Store) Reply(ctx context.Context, msgID int64) (*Message, error) {
+	ms, err := s.queryMessages(ctx, `WHERE m.reply_to = ? ORDER BY m.id LIMIT 1`, msgID)
+	if err != nil || len(ms) == 0 {
+		return nil, err
+	}
+	return &ms[0], nil
+}
