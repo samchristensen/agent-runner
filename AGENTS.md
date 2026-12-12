@@ -1,18 +1,25 @@
 # agent-runner: notes for agents
 
-## Pushing to main deploys the hub
+## Open a PR; Sam merges; merging deploys
 
-`main` is live. Within about a minute of a push, the hub VM (`sam-agent-hub`)
+**Never push to `main`.** Push a branch and open a pull request
+(`gh pr create`, with `GH_HOST=github.int.exe.xyz` on exe.dev VMs), then
+report it with `hub pr <url> "<title>"`. Sam reviews and merges.
+
+`main` is live. Within about a minute of a merge, the hub VM (`sam-agent-hub`)
 fetches it, runs `go vet ./...` and `go test ./...`, builds, restarts the
 hub, and checks `/healthz` (`deploy/autodeploy.sh`). If any step fails, the
 previous binary stays or is put back, Sam gets a push notification, and that
-commit is never retried: push a fix to deploy again.
+commit is never retried: a new PR with a fix deploys again.
+
+The hub VM holds the exe.dev token that controls every worker, and tests
+are the deploy gate, so a reviewed merge is the only way code reaches it.
 
 You are probably running *through* this hub, so:
 
-- Before you push: `go vet ./... && go test ./...` must pass locally. Add tests
-  for what you change; the tests are the only gate.
-- After you push, confirm the deploy (expect 1–3 minutes):
+- Before you open the PR: `go vet ./... && go test ./...` must pass locally.
+  Add tests for what you change.
+- After Sam merges, confirm the deploy (expect 1–3 minutes):
   ```
   curl -s https://hub.int.exe.xyz/healthz      # "ok <short sha of your commit>"
   hub version -v                               # full SHA, commit time, GitHub link

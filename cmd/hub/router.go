@@ -261,6 +261,10 @@ func (l *Launcher) resolveModel(ctx context.Context, model, prompt string) (stri
 
 // routeTask is POST /api/route {prompt}: what Auto would pick for this prompt.
 func (s *Server) routeTask(w http.ResponseWriter, r *http.Request) {
+	// Routing calls a LiteLLM decision model, which spends budget.
+	if !humanOnly(w, r, "model routing") {
+		return
+	}
 	l := s.launcher
 	if l == nil || l.router == nil {
 		httpError(w, http.StatusServiceUnavailable, "routing isn't configured on this hub")

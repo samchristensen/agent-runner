@@ -159,14 +159,17 @@ deploy/s3.sh sam-agent-hub          # once: the S3-compatible store for attachme
 deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service, install autodeploy
 ```
 
-**Pushing to `main` deploys.** `hub-autodeploy.timer` on the hub VM checks
-`main` every minute through the `samchristensen-agent-runner` GitHub
-integration (attached to the VM). For each new commit it runs `go vet` and
+**Merging to `main` deploys.** `hub-autodeploy.timer` on the hub VM checks
+`main` every minute through the read-only `samchristensen-agent-runner-ro`
+GitHub integration (attached to the VM). For each new commit it runs `go vet` and
 `go test`, then builds, installs, and restarts the hub, and waits for
 `/healthz` to answer `ok <version>`. A failure at any step puts the previous
 binary back, sends a push notification, and marks the commit failed, so the
-next attempt is the next push. Workers on this repo can push to `main` (see
-[`AGENTS.md`](AGENTS.md)), so the agents can improve the hub they run through.
+next attempt is the next merge. Workers on this repo don't push to `main`:
+they push a branch and open a PR, and the owner reviews and merges it (see
+[`AGENTS.md`](AGENTS.md)). That way the agents can improve the hub they run
+through, but only reviewed code reaches the VM that holds the exe.dev token.
+Branch protection on `main` (PR + owner approval, no bypass) enforces it.
 
 ```
 curl -s https://hub.int.exe.xyz/healthz                     # ok <deployed version>
@@ -214,15 +217,21 @@ later. Its log is `~/hub-bootstrap.log`; `~/.hub-bootstrap-ok` marks success.
 
 How workers reach LiteLLM without holding a key:
 
-- LiteLLM has a virtual key **"exe.dev Workers"** (with the same pass-through
-  grants as your machine keys in `litellm-customizations/access.json`).
+- LiteLLM has a virtual key **"exe.dev Workers (restricted)"** (with the same
+  pass-through grants as your machine keys in
+  `litellm-customizations/access.json`). It belongs to a non-admin
+  `internal_user` (`exe-dev-workers`), and its `allowed_routes` are only
+  `/v1/*` and those pass-through routes, so it can't reach LiteLLM's admin
+  API (`/key/*`, `/user/*`, `/config/*`, …). It has a `models` allow-list
+  (the LiteLLM models in your OpenCode config), `max_budget` $20 per day,
+  `rpm_limit` 300 and `tpm_limit` 5M.
 - That key lives only in the exe.dev **`litellm`** integration, an
   HTTP proxy with `--peer` to `https://trout-ocarina.exe.xyz:4000/`, attached
   to `tag:worker`. exe.dev replaces any `Authorization` header the VM sends
   with the real key, so the VM's config just carries a placeholder
   (`LITELLM_API_KEY=injected-by-exe`).
-- Only VMs tagged `worker` get it. Workers' spend shows up under that key
-  in LiteLLM; give it a `max_budget` there to cap it.
+- Only VMs tagged `worker` or `hub-worker` (and the hub VM, for model
+  routing) get it. Workers' spend shows up under that key in LiteLLM.
 
 exe.dev's own model gateway is also available on every VM (`exe-p-…` model
 IDs in OpenCode, billed to exe.dev credits) as a fallback.
@@ -241,7 +250,7 @@ server too. Errors or low confidence use the default. Settings are in
 Start a task from the hub UI (**+ New task**) or from any of your machines:
 
 ```
-hub run --repo samchristensen/bigtuna-blog "Add tags under each post; push to main."
+hub run --repo samchristensen/bigtuna-blog "Add tags under each post; open a PR."
 ```
 
 The hub creates a fresh VM for it, the worker bootstrap sets it up, the repo
@@ -278,10 +287,29 @@ the thread header.
 **Permissions.** The hub manages VMs with an exe.dev API token limited to
 `new, ls, ssh, rm, pause, resume` on VMs tagged `hub-worker`, the tag every
 VM it creates gets, so it can't touch your other VMs. Such a token can't
-attach integrations, so workers get theirs through the `hub-worker` tag:
-`litellm`, `dotfiles`, and the GitHub integrations for the repos in
-`HUB_REPOS`. Any hub worker can therefore reach any of those repos. Workers
-can't start other workers.
+attach integrations, so workers get theirs through the `hub-worker` tag.
+What that tag carries:
+
+| Integration | Access | Notes |
+|---|---|---|
+| `litellm` | inference only | restricted LiteLLM key, $20/day (see "Worker bootstrap") |
+| `dotfiles` | **read-only** | chezmoi at bootstrap; workers can't push. Your dev VMs and the LiteLLM host write through `dotfiles-rw` |
+| `samchristensen-agent-runner`, `samchristensen-bigtuna-blog` | read-write | workers push branches and open PRs; branch protection on `main` (PR + owner approval, no bypass) keeps them off `main` |
+| `samchristensen-litellm-customizations` | none | not on the tag: it controls the LLM gateway. Attach it to one VM for a task that needs it (`ssh exe.dev int attach samchristensen-litellm-customizations vm:<name> --for 4h`) |
+| `llm`, `notify`, `reflection`, `hub` | all VMs (`auto:all`) | exe.dev defaults; `llm` (exe.dev credits) and `notify` (push to your phone) have no per-VM cap |
+
+Every exe.dev GitHub integration (except ones made with `--act-as-user`)
+authenticates as the same exe.dev GitHub App, so GitHub can't tell a
+worker's push from one by your own VMs: only the exe.dev side
+(`--readonly`, which integrations a VM has) separates them, and branch
+protection is what keeps any of them off `main`.
+
+Any hub worker can still read every repo in `HUB_REPOS` it has an integration
+for, and write branches in agent-runner and bigtuna-blog. The hub VM itself
+fetches through the read-only `samchristensen-agent-runner-ro`. Workers
+can't start other workers, and can't call the web-UI-only routes
+(`/api/vms`, `/api/config`, `/api/route`, `/api/events`, VM and worker
+actions): those answer 403 to any request from a VM.
 
 ## Roadmap
 

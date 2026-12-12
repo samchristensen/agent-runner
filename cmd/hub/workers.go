@@ -90,6 +90,9 @@ func (l *Launcher) repoList() []string {
 // ---------- HTTP ----------
 
 func (s *Server) config(w http.ResponseWriter, r *http.Request) {
+	if !humanOnly(w, r, "the hub config") {
+		return
+	}
 	cfg := map[string]any{"launcher": s.launcher != nil, "attachments": s.blobs != nil,
 		"litellm_url": env("HUB_LITELLM_URL", "https://llm.tail0288b2.ts.net/ui/"), "build": build}
 	if s.blobs != nil {

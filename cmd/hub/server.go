@@ -145,6 +145,18 @@ func (s *Server) auth(next http.Handler) http.Handler {
 // as the human; browsers, VM tokens, and localhost see everything.
 func callerVM(r *http.Request) string { return r.Header.Get("X-Exedev-Source-Vm") }
 
+// humanOnly refuses requests that come from a VM (a worker or any other
+// machine on a peer integration) with 403 and reports whether the caller may
+// go on. Use it for routes only the web UI needs: they list metadata about
+// your machines or spend LiteLLM budget.
+func humanOnly(w http.ResponseWriter, r *http.Request, what string) bool {
+	if callerVM(r) != "" {
+		httpError(w, http.StatusForbidden, "only the human can use "+what+" (it's for the web UI)")
+		return false
+	}
+	return true
+}
+
 // ownThread loads a thread and checks the caller may act on it. It writes
 // the error response itself.
 func (s *Server) ownThread(w http.ResponseWriter, r *http.Request, id int64) (Thread, bool) {
