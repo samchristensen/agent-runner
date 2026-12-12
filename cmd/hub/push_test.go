@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -32,6 +33,12 @@ func TestPushSubscribeAPI(t *testing.T) {
 	_, k2 := call(t, ts, "GET", "/api/push/key", nil)
 	if k1["publicKey"] != k2["publicKey"] {
 		t.Fatal("VAPID key changes between calls")
+	}
+	// Exactly what a browser's PushSubscription.toJSON() produces.
+	browser := `{"endpoint":"https://push.example/browser","expirationTime":null,"keys":{"p256dh":"x","auth":"y"}}`
+	req, _ := http.NewRequest("POST", ts.URL+"/api/push/subscribe", strings.NewReader(browser))
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("browser-shaped subscription rejected: %v %v", resp, err)
 	}
 	bad := map[string]any{"endpoint": "http://insecure.example", "keys": map[string]string{"p256dh": "x", "auth": "y"}}
 	if code, _ := call(t, ts, "POST", "/api/push/subscribe", bad); code != 400 {

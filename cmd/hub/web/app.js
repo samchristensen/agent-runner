@@ -471,8 +471,9 @@ async function enablePush() {
   if (!reg) throw new Error("The service worker didn't start.");
   const { publicKey } = await api("/api/push/key");
   const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(publicKey) });
-  await api("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub.toJSON()) });
+  await sendSub(sub);
 }
+const sendSub = (sub) => { const { endpoint, keys } = sub.toJSON(); return api("/api/push/subscribe", { method: "POST", body: JSON.stringify({ endpoint, keys }) }); };
 async function disablePush() {
   const reg = await swReg;
   const sub = reg && await reg.pushManager.getSubscription();
@@ -484,7 +485,7 @@ async function refreshPushButtons() {
   state.push = await pushState();
   if (!state.current) renderHome(); // the dashboard draws the button from state.push
   // A renewed subscription needs to reach the hub again.
-  if (state.push === "on") { const reg = await swReg; const sub = await reg.pushManager.getSubscription(); api("/api/push/subscribe", { method: "POST", body: JSON.stringify(sub.toJSON()) }).catch(() => {}); }
+  if (state.push === "on") { const reg = await swReg; const sub = await reg.pushManager.getSubscription(); sendSub(sub).catch(() => {}); }
 }
 document.addEventListener("click", async (ev) => {
   const b = ev.target.closest(".push-btn");

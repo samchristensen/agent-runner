@@ -183,9 +183,12 @@ func (s *Server) pushKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"publicKey": pub})
 }
 
+// pushSubIn is a browser's PushSubscription.toJSON(), which also carries
+// expirationTime (null in practice); we accept and ignore it.
 type pushSubIn struct {
-	Endpoint string `json:"endpoint"`
-	Keys     struct {
+	Endpoint       string `json:"endpoint"`
+	ExpirationTime *int64 `json:"expirationTime"`
+	Keys           struct {
 		P256dh string `json:"p256dh"`
 		Auth   string `json:"auth"`
 	} `json:"keys"`
