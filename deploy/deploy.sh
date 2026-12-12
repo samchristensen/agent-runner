@@ -5,6 +5,10 @@
 #
 # Idempotent: rerun to upgrade. The database lives in the VM user's home
 # (~/.local/share/hub/hub.db) and survives upgrades.
+#
+# Also installs hub-autodeploy (deploy/autodeploy.sh), which redeploys the
+# hub on its own whenever main changes. A manual deploy counts as main's
+# current commit, so it stays until the next push to main.
 set -euo pipefail
 
 VM="${1:?usage: deploy/deploy.sh <vm-name>}"
@@ -20,6 +24,7 @@ mkdir -p "$ROOT/bin"
 
 echo "uploading to $DEST"
 scp -q -o StrictHostKeyChecking=accept-new "$ROOT/bin/hub-linux-amd64" "$DEST:/tmp/hub.new"
+scp -q -o StrictHostKeyChecking=accept-new "$ROOT/deploy/autodeploy.sh" "$DEST:/tmp/autodeploy.sh"
 
 "${SSH[@]}" "VM='$VM' bash -s" <<'EOF'
 set -euo pipefail
@@ -52,6 +57,17 @@ sudo systemctl restart hub.service
 sleep 1
 systemctl --no-pager --lines=3 status hub.service | head -8
 curl -fsS http://127.0.0.1:8000/healthz
+
+# Autodeploy: install/upgrade it, and mark main's current commit as handled.
+HUB_PUBLIC_URL="https://$VM.exe.xyz" bash /tmp/autodeploy.sh install
+rm -f /tmp/autodeploy.sh
+mkdir -p ~/.local/share/hub/autodeploy
+if MAIN="$(git ls-remote https://github.int.exe.xyz/samchristensen/agent-runner.git refs/heads/main 2>/dev/null | cut -f1)" && [ -n "$MAIN" ]; then
+  echo "$MAIN" > ~/.local/share/hub/autodeploy/deployed
+else
+  echo "warning: can't read main from GitHub; attach the repo's GitHub integration to this VM:"
+  echo "  ssh exe.dev int attach samchristensen-agent-runner vm:$VM"
+fi
 EOF
 
 echo "deployed: https://$VM.exe.xyz/"

@@ -122,8 +122,27 @@ go test ./...
 go build -o bin/hub ./cmd/hub
 HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db --notify-url off
 deploy/s3.sh sam-agent-hub          # once: the S3-compatible store for attachments
-deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service
+deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service, install autodeploy
 ```
+
+**Pushing to `main` deploys.** `hub-autodeploy.timer` on the hub VM checks
+`main` every minute through the `samchristensen-agent-runner` GitHub
+integration (attached to the VM). For each new commit it runs `go vet` and
+`go test`, then builds, installs, and restarts the hub, and waits for
+`/healthz` to answer `ok <version>`. A failure at any step puts the previous
+binary back, sends a push notification, and marks the commit failed, so the
+next attempt is the next push. Workers on this repo can push to `main` (see
+[`AGENTS.md`](AGENTS.md)), so the agents can improve the hub they run through.
+
+```
+curl -s https://hub.int.exe.xyz/healthz                     # ok <deployed version>
+ssh sam-agent-hub.exe.xyz journalctl -u hub-autodeploy -n 50
+ssh sam-agent-hub.exe.xyz cat .local/share/hub/autodeploy/last.log
+ssh sam-agent-hub.exe.xyz sudo systemctl disable --now hub-autodeploy.timer   # pause it
+```
+
+To retry a failed commit without a new push, delete its line from
+`~/.local/share/hub/autodeploy/failed` on the VM.
 
 ## Worker bootstrap
 
@@ -213,7 +232,7 @@ can't start other workers.
 2. MCP server with the same verbs, for agents that prefer tools
 3. GitHub events: PRs, CI, and reviews flow into threads automatically
 4. ~~Task dispatch: a worker VM per task, conversation via `hub agent`, pause/wake/delete~~
-5. Self-deploy: the hub updates itself when `main` changes
+5. ~~Self-deploy: the hub updates itself when `main` changes~~
 6. ~~Live state, rich messages, attachments in an object store, steer/interrupt/stop, Pi~~
 7. Harness dialogs (OpenCode permission prompts, Pi extension dialogs) as hub
    questions instead of auto-approve/cancel
