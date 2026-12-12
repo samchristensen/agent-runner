@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -13,64 +14,89 @@ import (
 	"time"
 )
 
-// harness knows how to run one coding agent non-interactively: start a
-// session with a prompt, and resume that same session with a new message.
+// `hub agent` runs a coding agent for a hub thread and keeps it reachable:
+//
+//   - while the agent works, your messages are handed to it before its next
+//     model call (steering), and an interrupt or stop aborts its turn;
+//   - when its turn ends, it waits for your next message and resumes the
+//     same session with it.
+//
+// Everything harness-specific lives behind the driver interface, one
+// implementation per harness (agent_opencode.go, agent_pi.go). The hub
+// itself never knows which harness runs.
+
+// driver runs one agent session.
+type driver interface {
+	// Turn sends a prompt (with optional image files) and blocks until the
+	// agent has finished working on it.
+	Turn(ctx context.Context, prompt string, files []string) error
+	// Steer hands a message to the running turn; the agent sees it before
+	// its next model call. id makes retries idempotent where the harness
+	// supports it. errNotRunning if no turn is running.
+	Steer(ctx context.Context, id, text string, files []string) error
+	// Interrupt aborts the running turn; Turn then returns.
+	// errNotRunning if no turn is running.
+	Interrupt(ctx context.Context) error
+	Close() error
+}
+
+var (
+	errNotRunning  = errors.New("no turn is running")
+	errUnsupported = errors.New("not supported by this harness")
+)
+
+type driverOpts struct {
+	session string
+	model   string
+	title   string
+	resume  bool // the session already exists
+	log     io.Writer
+}
+
+// harness describes one supported agent. Only open-source harnesses are
+// supported: OpenCode and Pi.
 type harness struct {
-	start  func(session, model, title, prompt string) []string
-	resume func(session, model, prompt string) []string
+	bin       string
+	sessionID func(tid int64) string
+	open      func(o driverOpts) (driver, error)
 }
 
 var harnesses = map[string]harness{
-	"opencode": {
-		// --session creates the session under our id if it doesn't exist,
-		// so resuming needs no output parsing. --auto approves permission
-		// prompts that nobody is there to answer.
-		start: func(session, model, title, prompt string) []string {
-			args := []string{"opencode", "run", "--auto", "--session", session, "--title", title}
-			if model != "" {
-				args = append(args, "--model", model)
-			}
-			return append(args, prompt)
-		},
-		resume: func(session, model, prompt string) []string {
-			args := []string{"opencode", "run", "--auto", "--session", session}
-			if model != "" {
-				args = append(args, "--model", model)
-			}
-			return append(args, prompt)
-		},
-	},
+	"opencode": {bin: "opencode", sessionID: func(t int64) string { return fmt.Sprintf("ses_hubthread%d", t) }, open: openOpenCode},
+	"pi":       {bin: "pi", sessionID: func(t int64) string { return fmt.Sprintf("hubthread-%d", t) }, open: openPi},
 }
 
-const agentPreamble = `You are working in hub thread #%d, which the human watches (often from a phone).
-You are already joined to it: do NOT run "hub join". Use the hub skill for everything else:
-"hub say" for progress at milestones, "hub ask" + "hub wait" for decisions,
-"hub pr"/"hub link" for results, and "hub done"/"hub fail" with a summary when the task ends.
+func harnessNames() string { return "opencode, pi" }
+
+const agentPreamble = `You are working in hub thread #%d, which the human watches live (often from a phone).
+You are already joined to it: do NOT run "hub join". Use the hub skill throughout:
+- "hub now" whenever you start something new, and "hub plan" for your checklist (live, no notifications)
+- "hub say" at milestones, "hub decide" for notable choices, "hub blocked" if you're stuck
+- "hub ask" (with --choice, --file, or "hub screenshot URL --ask") for decisions; then "hub wait"
+- "hub diff", "hub log", "hub attach", "hub pr", "hub link" to show results
+- "hub done"/"hub fail" with a summary when the task ends.
+Messages from the human may arrive while you work: they appear as user messages. Act on them.
 After your turn ends, the human can still reply in the thread; you'll be resumed with their message.
 
 The task:
 
 `
 
-// agent runs a coding agent for a hub thread and keeps it reachable: when
-// the agent's turn ends, it waits for the human's next message in the hub
-// and resumes the same session with it, until stopped.
-//
-//	hub agent [--harness opencode] [--model M] [--agent NAME] [--title T] PROMPT...|-
-//	hub agent --resume [-t ID] [--session S]   just listen; resume when the human writes
+// hub agent [--harness opencode|pi] [--model M] [--agent NAME] [--title T] PROMPT...|-
+// hub agent --resume [-t ID] [--session S]   just listen; resume when the human writes
 func (c *client) agent(o parsedArgs) error {
 	name := o.get("harness", "opencode")
 	h, ok := harnesses[name]
 	if !ok {
-		return fmt.Errorf("unknown harness %q (supported: opencode)", name)
+		return fmt.Errorf("unknown harness %q (supported: %s)", name, harnessNames())
 	}
-	if _, err := exec.LookPath(name); err != nil {
-		return fmt.Errorf("%s is not installed", name)
+	if _, err := exec.LookPath(h.bin); err != nil {
+		return fmt.Errorf("%s is not installed", h.bin)
 	}
 	resume := o.bools["resume"]
 	prompt, err := text(o.args, !resume)
 	if err != nil {
-		return errors.New("usage: hub agent [--harness opencode] [--model M] [--title T] PROMPT...  (or --resume)")
+		return fmt.Errorf("usage: hub agent [--harness %s] [--model M] [--title T] PROMPT...  (or --resume)", strings.ReplaceAll(harnessNames(), ", ", "|"))
 	}
 	model := o.get("model", "")
 	title := o.get("title", firstLine(prompt, 80))
@@ -95,14 +121,21 @@ func (c *client) agent(o parsedArgs) error {
 		}
 	}
 	os.Setenv("HUB_THREAD", strconv.FormatInt(tid, 10))
-	session := o.get("session", fmt.Sprintf("ses_hubthread%d", tid))
+	session := o.get("session", h.sessionID(tid))
 	logf("thread %d, %s session %s", tid, name, session)
+
+	d, err := h.open(driverOpts{session: session, model: model, title: title, resume: resume, log: os.Stdout})
+	if err != nil {
+		return fmt.Errorf("starting %s: %w", name, err)
+	}
+	defer d.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	a := &agentRun{c: c, tid: tid, d: d}
 
 	if !resume {
-		c.turn(ctx, tid, h.start(session, model, title, fmt.Sprintf(agentPreamble, tid)+prompt))
+		a.turn(ctx, fmt.Sprintf(agentPreamble, tid)+prompt, nil)
 	}
 	for ctx.Err() == nil {
 		msgs, err := c.waitForHuman(ctx, tid)
@@ -114,39 +147,197 @@ func (c *client) agent(o parsedArgs) error {
 			sleep(ctx, 5*time.Second)
 			continue
 		}
+		last := int64(num(msgs[len(msgs)-1]["id"]))
+		// A stop with nothing running: nothing to do but acknowledge it.
+		var work []map[string]any
+		for _, m := range msgs {
+			if str(m["kind"]) != "stop" {
+				work = append(work, m)
+			}
+		}
+		if len(work) == 0 {
+			c.ack(tid, last)
+			c.setStatus(tid, "idle", "Nothing was running. Reply here to continue.")
+			continue
+		}
 		c.setStatus(tid, "running", "")
 		// Acknowledge before the turn: if this listener dies mid-turn, a new
 		// one shouldn't replay the same messages.
-		c.ack(tid, int64(num(msgs[len(msgs)-1]["id"])))
-		c.turn(ctx, tid, h.resume(session, model, humanPrompt(msgs)))
+		c.ack(tid, last)
+		p, files := a.humanPrompt(ctx, work, false)
+		a.turn(ctx, p, files)
 	}
 	logf("stopped")
 	return nil
 }
 
-// turn runs one agent invocation, then marks the thread idle if the agent
-// left it running (it ended its turn without done/fail or a question).
-func (c *client) turn(ctx context.Context, tid int64, argv []string) {
-	logf("running %s", strings.Join(argv[:min(len(argv), 5)], " "))
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 10 * time.Second
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return
+type agentRun struct {
+	c   *client
+	tid int64
+	d   driver
+}
+
+type watchResult struct {
+	kind string // "", "interrupt", or "stop"
+	upto int64
+	msgs []map[string]any
+}
+
+// turn runs prompts until the agent's work is done: one turn, plus another
+// for each interrupt (which carries your new instructions). Your messages
+// meanwhile are steered into the running turn.
+func (a *agentRun) turn(ctx context.Context, prompt string, files []string) {
+	for prompt != "" && ctx.Err() == nil {
+		wctx, stopWatch := context.WithCancel(ctx)
+		result := make(chan watchResult, 1)
+		go func() { result <- a.watch(wctx) }()
+		logf("turn: %s", firstLine(prompt, 70))
+		err := a.d.Turn(ctx, prompt, files)
+		stopWatch()
+		wr := <-result
+		prompt, files = "", nil
+		if ctx.Err() != nil {
+			return
+		}
+		switch wr.kind {
+		case "interrupt":
+			a.c.ack(a.tid, wr.upto)
+			prompt, files = a.humanPrompt(ctx, wr.msgs, true)
+			continue
+		case "stop":
+			a.c.ack(a.tid, wr.upto)
+			a.c.setStatus(a.tid, "idle", "Stopped by you. Reply here to continue.")
+			return
+		}
+		// Messages the agent already read during its turn (hub command
+		// output) don't need to be sent again.
+		a.c.ack(a.tid, 0)
+		note := "Turn ended. Reply here to continue."
+		if err != nil {
+			note = fmt.Sprintf("The agent exited with an error (%v). Reply here to retry or continue.", err)
+		}
+		if a.c.threadStatus(a.tid) == "running" {
+			a.c.setStatus(a.tid, "idle", note)
+		}
 	}
-	// Messages the agent already read during its turn (hub command output)
-	// don't need to be sent again.
-	c.ack(tid, 0)
-	status := c.threadStatus(tid)
-	note := "Turn ended. Reply here to continue."
-	if err != nil {
-		note = fmt.Sprintf("The agent exited with an error (%v). Reply here to retry or continue.", err)
+}
+
+// watch follows the thread while a turn runs. Ordinary messages are steered
+// into the turn; an interrupt or stop aborts it and ends the watch.
+func (a *agentRun) watch(ctx context.Context) watchResult {
+	steer := true
+	for ctx.Err() == nil {
+		q := "?wait=50"
+		if !steer {
+			q += "&urgent=1" // only wake up for an interrupt or stop
+		}
+		out, err := a.c.doCtx(ctx, "GET", fmt.Sprintf("/api/threads/%d/listen%s", a.tid, q), nil, 80*time.Second)
+		if err != nil {
+			if ctx.Err() == nil {
+				logf("watching for messages: %v (retrying)", err)
+				sleep(ctx, 5*time.Second)
+			}
+			continue
+		}
+		msgs := list(out["messages"])
+		var unsent []map[string]any // not steered: they go with an interrupt
+		for _, m := range msgs {
+			mid := int64(num(m["id"]))
+			switch kind := str(m["kind"]); kind {
+			case "interrupt", "stop":
+				logf("%s from the human: interrupting the turn", kind)
+				if err := a.d.Interrupt(ctx); err != nil && !errors.Is(err, errNotRunning) {
+					logf("interrupt: %v", err)
+					a.warn(fmt.Sprintf("couldn't interrupt the agent cleanly (%v); it will pick up your message when its turn ends", err))
+				}
+				return watchResult{kind: kind, upto: mid, msgs: append(unsent, m)}
+			default:
+				if !steer {
+					unsent = append(unsent, m)
+					continue
+				}
+				text, files := a.steerText(ctx, m)
+				err := a.d.Steer(ctx, fmt.Sprintf("hub%dm%d", a.tid, mid), text, files)
+				switch {
+				case err == nil:
+					logf("steered message #%d into the turn", mid)
+					a.c.ack(a.tid, mid)
+					continue
+				case errors.Is(err, errNotRunning) || ctx.Err() != nil:
+					return watchResult{} // the turn is ending; the listener takes it from here
+				default:
+					// Can't steer: leave messages for the end of the turn
+					// (or the agent's own hub commands), still honoring
+					// interrupts.
+					logf("steering: %v; delivering messages when the turn ends", err)
+					steer = false
+					unsent = append(unsent, m)
+				}
+			}
+		}
 	}
-	if status == "running" {
-		c.setStatus(tid, "idle", note)
+	return watchResult{}
+}
+
+func (a *agentRun) warn(msg string) {
+	a.c.do("POST", fmt.Sprintf("/api/threads/%d/messages", a.tid), map[string]any{"kind": "say", "body": "⚠️ hub agent: " + msg, "notify": false}, 15*time.Second)
+}
+
+// humanPrompt turns your messages into the agent's next prompt. Images you
+// attached are downloaded and passed to the agent directly.
+func (a *agentRun) humanPrompt(ctx context.Context, msgs []map[string]any, interrupted bool) (string, []string) {
+	var b strings.Builder
+	if interrupted {
+		b.WriteString("The human INTERRUPTED you in the hub thread. Your previous work was stopped mid-step; check the state of anything you were changing. Their message:\n")
+	} else {
+		b.WriteString("The human replied in the hub thread:\n")
 	}
+	var files []string
+	for _, m := range msgs {
+		b.WriteString("\n---\n")
+		text, f := a.messageText(ctx, m)
+		b.WriteString(text)
+		files = append(files, f...)
+	}
+	b.WriteString("---\n\nAct on it, keep the human posted through the hub as before, and end with hub done/fail if the work is finished.")
+	return b.String(), files
+}
+
+func (a *agentRun) steerText(ctx context.Context, m map[string]any) (string, []string) {
+	text, files := a.messageText(ctx, m)
+	return "Message from the human in the hub thread (sent while you were working; take it into account now):\n\n" + text, files
+}
+
+// messageText renders one message for the agent, fetching image
+// attachments so they can be handed over as files.
+func (a *agentRun) messageText(ctx context.Context, m map[string]any) (string, []string) {
+	var b strings.Builder
+	if m["reply_to"] != nil {
+		fmt.Fprintf(&b, "(answering your question #%d)\n", int(num(m["reply_to"])))
+	}
+	if data, ok := m["data"].(map[string]any); ok && data["choice"] != nil {
+		fmt.Fprintf(&b, "[picked choice %d: %s]\n", int(num(data["choice"])), str(data["label"]))
+	}
+	if body := str(m["body"]); body != "📎" {
+		b.WriteString(body)
+		b.WriteString("\n")
+	}
+	var files []string
+	for _, at := range list(m["attachments"]) {
+		aid := int64(num(at["id"]))
+		name, ctype := str(at["name"]), str(at["content_type"])
+		if strings.HasPrefix(ctype, "image/") && num(at["size"]) <= 5<<20 && len(files) < 5 {
+			if p, err := a.c.download(ctx, aid, ""); err == nil {
+				files = append(files, p)
+				fmt.Fprintf(&b, "(attached image %s, included with this message; saved at %s)\n", name, p)
+				continue
+			} else {
+				logf("downloading attachment %d: %v", aid, err)
+			}
+		}
+		fmt.Fprintf(&b, "(attachment #%d: %s, %s. Download it with: hub get %d)\n", aid, name, ctype, aid)
+	}
+	return b.String(), files
 }
 
 // waitForHuman blocks until the human writes something the listener hasn't
@@ -156,7 +347,7 @@ func (c *client) waitForHuman(ctx context.Context, tid int64) ([]map[string]any,
 	for ctx.Err() == nil {
 		// Short polls: if the VM is paused and resumed mid-poll, the dead
 		// connection is noticed within a minute and a half.
-		out, err := c.do("GET", fmt.Sprintf("/api/threads/%d/listen?wait=50", tid), nil, 80*time.Second)
+		out, err := c.doCtx(ctx, "GET", fmt.Sprintf("/api/threads/%d/listen?wait=50", tid), nil, 80*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -173,21 +364,6 @@ func (c *client) ack(tid, upto int64) {
 	if _, err := q.do("POST", fmt.Sprintf("/api/threads/%d/ack", tid), map[string]int64{"upto": upto}, 15*time.Second); err != nil {
 		logf("ack: %v", err)
 	}
-}
-
-func humanPrompt(msgs []map[string]any) string {
-	var b strings.Builder
-	b.WriteString("The human replied in the hub thread:\n")
-	for _, m := range msgs {
-		b.WriteString("\n---\n")
-		if m["reply_to"] != nil {
-			fmt.Fprintf(&b, "(answering your question #%d)\n", int(num(m["reply_to"])))
-		}
-		b.WriteString(str(m["body"]))
-		b.WriteString("\n")
-	}
-	b.WriteString("---\n\nAct on it, keep the human posted through the hub as before, and end with hub done/fail if the work is finished.")
-	return b.String()
 }
 
 func (c *client) threadStatus(tid int64) string {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -61,21 +62,35 @@ func newClient(asJSON bool) *client {
 }
 
 func (c *client) do(method, path string, in any, timeout time.Duration) (map[string]any, error) {
+	return c.doCtx(context.Background(), method, path, in, timeout)
+}
+
+func (c *client) doCtx(ctx context.Context, method, path string, in any, timeout time.Duration) (map[string]any, error) {
 	var body io.Reader
+	ctype := ""
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
 			return nil, err
 		}
-		body = bytes.NewReader(b)
+		body, ctype = bytes.NewReader(b), "application/json"
 	}
-	req, err := http.NewRequest(method, c.base+path, body)
+	resp, err := c.send(ctx, method, path, body, ctype, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return c.decode(resp)
+}
+
+// send makes a raw request to the hub.
+func (c *client) send(ctx context.Context, method, path string, body io.Reader, ctype string, timeout time.Duration) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
 	}
 	if c.token != "" {
 		req.Header.Set("X-Exedev-Authorization", "Bearer "+c.token)
@@ -84,6 +99,10 @@ func (c *client) do(method, path string, in any, timeout time.Duration) (map[str
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach hub at %s: %w", c.base, err)
 	}
+	return resp, nil
+}
+
+func (c *client) decode(resp *http.Response) (map[string]any, error) {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
@@ -105,9 +124,13 @@ func (c *client) do(method, path string, in any, timeout time.Duration) (map[str
 }
 
 func runClient(cmd string, args []string) error {
-	valued := map[string]string{"thread": "t", "timeout": "", "status": "", "limit": "", "agent": "", "kind": "", "repo": "", "branch": "", "title": "", "wait": "", "harness": "", "model": "", "session": ""}
-	lenient := map[string]bool{"run": true, "say": true, "ask": true, "done": true, "fail": true, "status": true, "tell": true, "reply": true, "join": true, "link": true, "pr": true}[cmd]
-	o, err := parseArgs(args, valued, []string{"json", "new", "resume"}, lenient)
+	valued := map[string]string{"thread": "t", "timeout": "", "status": "", "limit": "", "agent": "", "kind": "", "repo": "", "branch": "", "title": "",
+		"wait": "", "harness": "", "model": "", "session": "", "choice": "", "recommend": "", "file": "f", "attachment": "", "output": "o",
+		"width": "", "height": "", "delay": ""}
+	lenient := map[string]bool{"run": true, "say": true, "ask": true, "confirm": true, "decide": true, "blocked": true, "done": true, "fail": true,
+		"status": true, "tell": true, "reply": true, "join": true, "link": true, "pr": true, "now": true, "plan": true, "progress": true,
+		"summary": true, "attach": true, "screenshot": true, "stop": true, "log": true}[cmd]
+	o, err := parseArgs(args, valued, []string{"json", "new", "resume", "notify", "quiet", "ask", "interrupt", "staged"}, lenient)
 	if err != nil {
 		return err
 	}
@@ -121,9 +144,10 @@ func runClient(cmd string, args []string) error {
 	case "run":
 		prompt, err := text(o.args, true)
 		if err != nil {
-			return errors.New("usage: hub run [--repo owner/name] [--model M] [--title T] TASK...|-")
+			return errors.New("usage: hub run [--harness opencode|pi] [--repo owner/name] [--model M] [--title T] TASK...|-")
 		}
-		out, err := c.do("POST", "/api/tasks", map[string]string{"repo": o.get("repo", ""), "prompt": prompt, "title": o.get("title", ""), "model": o.get("model", "")}, 60*time.Second)
+		out, err := c.do("POST", "/api/tasks", map[string]string{"repo": o.get("repo", ""), "prompt": prompt, "title": o.get("title", ""),
+			"model": o.get("model", ""), "harness": o.get("harness", "")}, 60*time.Second)
 		if err != nil {
 			return err
 		}
@@ -134,8 +158,25 @@ func runClient(cmd string, args []string) error {
 		return nil
 	case "join":
 		return c.join(o)
-	case "say", "ask":
+	case "say", "ask", "decide", "blocked":
 		return c.post(o, cmd)
+	case "confirm":
+		o.vals["confirm"] = "1"
+		return c.post(o, "ask")
+	case "now", "plan", "progress", "summary":
+		return c.state(o, cmd)
+	case "attach":
+		return c.attach(o)
+	case "diff":
+		return c.diff(o)
+	case "log":
+		return c.logCmd(o)
+	case "screenshot":
+		return c.screenshot(o)
+	case "get":
+		return c.get(o)
+	case "stop":
+		return c.stop(o)
 	case "wait":
 		return c.wait(o)
 	case "inbox":
@@ -283,11 +324,15 @@ func runClient(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := c.do("POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"author": "human", "body": body}, 30*time.Second); err != nil {
+		kind := "say"
+		if o.bools["interrupt"] {
+			kind = "interrupt"
+		}
+		if _, err := c.do("POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"author": "human", "kind": kind, "body": body}, 30*time.Second); err != nil {
 			return err
 		}
 		if !c.json {
-			fmt.Printf("sent to thread %d\n", tid)
+			fmt.Printf("sent to thread %d%s\n", tid, map[bool]string{true: " (interrupting the agent)"}[kind == "interrupt"])
 		}
 		return nil
 	}
@@ -338,36 +383,6 @@ func (c *client) join(o parsedArgs) error {
 	}
 	if !c.json {
 		fmt.Printf("joined thread %d. Other hub commands run from %s will use it.\n", id, stateKey())
-	}
-	return nil
-}
-
-func (c *client) post(o parsedArgs, kind string) error {
-	body, err := text(o.args, true)
-	if err != nil {
-		return err
-	}
-	id, err := c.threadID(o)
-	if err != nil {
-		return err
-	}
-	out, err := c.do("POST", fmt.Sprintf("/api/threads/%d/messages?inbox=1", id), map[string]string{"kind": kind, "body": body}, 30*time.Second)
-	if err != nil {
-		return err
-	}
-	mid := int64(num(out["message"].(map[string]any)["id"]))
-	if !c.json {
-		if kind == "ask" {
-			fmt.Printf("asked question #%d. Get the answer with: hub wait %d\n", mid, mid)
-		} else {
-			fmt.Printf("posted #%d\n", mid)
-		}
-		printInbox(out["inbox"])
-	}
-	if kind == "ask" && o.get("wait", "") != "" {
-		o.args = []string{strconv.FormatInt(mid, 10)}
-		o.vals["timeout"] = o.get("wait", "")
-		return c.wait(o)
 	}
 	return nil
 }
@@ -431,26 +446,6 @@ func printInbox(v any) bool {
 		printMessage(m, true)
 	}
 	return len(ms) > 0
-}
-
-func printMessage(m map[string]any, isNew bool) {
-	head := fmt.Sprintf("#%d %s", int(num(m["id"])), str(m["author"]))
-	switch {
-	case m["reply_to"] != nil:
-		head += fmt.Sprintf(" (answer to #%d)", int(num(m["reply_to"])))
-	case str(m["kind"]) == "ask":
-		if b, _ := m["answered"].(bool); b {
-			head += " asked (answered)"
-		} else {
-			head += " asked (open)"
-		}
-	case str(m["kind"]) != "say":
-		head += " [" + str(m["kind"]) + "]"
-	}
-	if isNew && str(m["author"]) == "human" {
-		head = ">>> message from the human: " + head
-	}
-	fmt.Printf("%s · %s\n%s\n\n", head, ago(num(m["created_at"])), strings.TrimRight(str(m["body"]), "\n"))
 }
 
 // text joins positional args into a message, reading stdin for "-".

@@ -17,6 +17,8 @@
 #                     (default https://llm.tail0288b2.ts.net)
 #   WORKER_MODEL      OpenCode default model when the gateway is in use
 #                     (default litellm/claude-sonnet-5-5; "keep" leaves yours)
+#   INSTALL_PI        install the Pi agent if missing (default yes)
+#   INSTALL_CHROME    install a headless Chrome for "hub screenshot" (default yes)
 #
 # Safe to rerun. Logs to ~/hub-bootstrap.log.
 set -uo pipefail
@@ -26,11 +28,14 @@ DOTFILES_REPO="${DOTFILES_REPO:-samchristensen/dotfiles}"
 LLM_GATEWAY="${LLM_GATEWAY:-}"
 LLM_GATEWAY_FROM="${LLM_GATEWAY_FROM:-https://llm.tail0288b2.ts.net}"
 WORKER_MODEL="${WORKER_MODEL:-litellm/claude-sonnet-5-5}"
+INSTALL_PI="${INSTALL_PI:-yes}"
+INSTALL_CHROME="${INSTALL_CHROME:-yes}"
 
 # Setup scripts may run as root; everything here belongs to the login user.
 if [ "$(id -u)" = 0 ] && id exedev >/dev/null 2>&1; then
   exec sudo -u exedev -H env HUB_URL="$HUB_URL" DOTFILES_REPO="$DOTFILES_REPO" \
-    LLM_GATEWAY="$LLM_GATEWAY" LLM_GATEWAY_FROM="$LLM_GATEWAY_FROM" WORKER_MODEL="$WORKER_MODEL" bash "$0"
+    LLM_GATEWAY="$LLM_GATEWAY" LLM_GATEWAY_FROM="$LLM_GATEWAY_FROM" WORKER_MODEL="$WORKER_MODEL" \
+    INSTALL_PI="$INSTALL_PI" INSTALL_CHROME="$INSTALL_CHROME" bash "$0"
 fi
 
 cd "$HOME"
@@ -78,6 +83,16 @@ if [ "$DOTFILES_REPO" != "none" ]; then
   fi
 fi
 
+# Pi is the other supported agent (hub run --harness pi). Its LiteLLM
+# provider comes with the dotfiles (~/.pi/agent/models.json).
+if [ "$INSTALL_PI" = yes ] && ! command -v pi >/dev/null; then
+  step "Pi agent"
+  curl -fsSL https://pi.dev/install.sh | sh </dev/null || echo "warning: Pi install failed (only needed for --harness pi)"
+  export PATH="$HOME/.local/bin:$PATH"
+  command -v pi >/dev/null && pi --version
+fi
+mkdir -p "$HOME/.pi/agent"
+
 # After dotfiles, so the skill lands next to your other skills.
 step "hub skill"
 hub skill install || failed+=("hub skill")
@@ -89,6 +104,8 @@ fi
 
 if [ -n "$LLM_GATEWAY" ]; then
   step "LLM gateway: $LLM_GATEWAY_FROM -> $LLM_GATEWAY"
+  pimodels="$HOME/.pi/agent/models.json"
+  [ -f "$pimodels" ] && sed -i "s#${LLM_GATEWAY_FROM%/}#${LLM_GATEWAY%/}#g" "$pimodels"
   cfg="$HOME/.config/opencode/opencode.jsonc"
   if [ -f "$cfg" ]; then
     sed -i "s#${LLM_GATEWAY_FROM%/}#${LLM_GATEWAY%/}#g" "$cfg"
@@ -106,6 +123,13 @@ if [ -n "$LLM_GATEWAY" ]; then
   (umask 077; echo "injected-by-exe" > "$HOME/.config/litellm-media/api_key")
   echo 'export LITELLM_API_KEY=injected-by-exe' | sudo tee /etc/profile.d/litellm.sh >/dev/null
   grep -q LITELLM_API_KEY "$HOME/.bashrc" 2>/dev/null || sed -i '1i export LITELLM_API_KEY=injected-by-exe' "$HOME/.bashrc"
+fi
+
+# A headless Chrome for "hub screenshot". It's large and only needed later,
+# so it installs in the background and never holds up the worker.
+if [ "$INSTALL_CHROME" = yes ] && command -v npx >/dev/null && ! ls -d "$HOME"/.cache/ms-playwright/chromium_headless_shell-* >/dev/null 2>&1; then
+  step "headless Chrome (background, log: ~/hub-chrome-install.log)"
+  nohup npx -y playwright@latest install chromium-headless-shell >"$HOME/hub-chrome-install.log" 2>&1 &
 fi
 
 if [ ${#failed[@]} -eq 0 ]; then

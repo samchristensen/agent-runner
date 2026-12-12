@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
-const state = { threads: [], current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false } };
+const state = { threads: [], current: null, thread: null, messages: [], replyTo: null, filter: "", deferHome: false, config: { launcher: false }, pending: [], planOpen: null };
 const coarse = matchMedia("(pointer: coarse)").matches; // phones: Enter makes a newline
 
 // ---------- api ----------
@@ -15,8 +15,17 @@ async function api(path, opts = {}) {
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
 }
-const sendHuman = (threadId, body, replyTo) =>
-  api(`/api/threads/${threadId}/messages`, { method: "POST", body: JSON.stringify({ author: "human", kind: "say", body, ...(replyTo ? { reply_to: replyTo } : {}) }) });
+const sendHuman = (threadId, body, replyTo, extra = {}) =>
+  api(`/api/threads/${threadId}/messages`, { method: "POST", body: JSON.stringify({ author: "human", kind: "say", body, ...(replyTo ? { reply_to: replyTo } : {}), ...extra }) });
+// Files go to the hub's object store first; the message then refers to them.
+async function uploadFile(threadId, file) {
+  const res = await fetch(`/api/threads/${threadId}/attachments?author=human&name=${encodeURIComponent(file.name || "pasted.png")}`, {
+    method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream", Accept: "application/json" },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data.attachment;
+}
 
 // ---------- text ----------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -79,6 +88,43 @@ const pill = (s) => `<span class="pill st-${s}"><span class="dot st-${s}"></span
 const chips = (arts) => arts.length ? `<div class="chips">${arts.map((a) =>
   `<a class="chip ${a.kind}" href="${esc(a.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${a.kind === "pr" ? "⇄ PR" + (prNumber(a.url) ? " #" + prNumber(a.url) : "") : "↗"} ${esc(a.label || (a.kind === "pr" ? "" : a.url.replace(/^https?:\/\//, "")))}</a>`).join("")}</div>` : "";
 const agentShort = (a) => esc(a.split("@")[0]);
+const HARNESS = { opencode: "OpenCode", pi: "Pi" };
+const isImage = (a) => /^image\/(png|jpeg|gif|webp)$/.test(a.content_type);
+const size = (n) => n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+const attURL = (a) => `/api/attachments/${a.id}`;
+function attachmentsHTML(m) {
+  const as = (m.attachments || []).filter(() => m.kind !== "diff" && m.kind !== "log");
+  if (!as.length) return "";
+  const imgs = as.filter(isImage), files = as.filter((a) => !isImage(a));
+  return (imgs.length ? `<div class="thumbs">${imgs.map((a) => `<button type="button" class="thumb" data-lightbox="${a.id}" title="${esc(a.name)}"><img loading="lazy" src="${attURL(a)}" alt="${esc(a.name)}"></button>`).join("")}</div>` : "")
+    + (files.length ? `<div class="chips files">${files.map((a) => `<a class="chip" href="${attURL(a)}?download=1">📎 ${esc(a.name)} <span class="muted">${size(a.size)}</span></a>`).join("")}</div>` : "");
+}
+// diff and log content lives in the object store; it loads when opened.
+function blobHTML(m) {
+  const a = (m.attachments || [])[0];
+  if (!a) return md(m.body);
+  return `<details class="blob ${m.kind}" data-blob="${a.id}"><summary>${m.kind === "diff" ? "± " : "▤ "}${esc(m.body)} <span class="muted">${size(a.size)}</span></summary><div class="blob-body">Loading…</div>
+    <a class="blob-dl" href="${attURL(a)}?download=1">Download ${esc(a.name)}</a></details>`;
+}
+function renderDiff(text) {
+  return `<pre class="diff">${text.split("\n").map((l) => {
+    const c = l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") || l.startsWith("index ") ? "meta"
+      : l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
+    return `<span class="${c}">${esc(l) || " "}</span>`;
+  }).join("\n")}</pre>`;
+}
+function choicesHTML(m, compact) {
+  const cs = m.data?.choices;
+  if (!cs?.length || m.answered) return "";
+  return `<div class="choices ${compact ? "compact" : ""}">${cs.map((c, i) =>
+    `<button type="button" class="choice ${m.data.recommend === i + 1 ? "rec" : ""}" data-choice="${i + 1}" data-q="${m.id}" data-thread="${m.thread_id}">${esc(c)}${m.data.recommend === i + 1 ? ` <span class="rec-tag">recommended</span>` : ""}</button>`).join("")}</div>`;
+}
+const progressBar = (p) => p && p.total ? `<div class="progress" title="${p.done}/${p.total}${p.label ? " " + esc(p.label) : ""}"><div style="width:${Math.round(100 * p.done / p.total)}%"></div></div>` : "";
+const planCount = (plan) => plan?.length ? `${plan.filter((p) => p.done).length}/${plan.length}` : "";
+function nowLine(t, cls = "") {
+  if (!t.now) return "";
+  return `<div class="now ${cls}"><span class="dot st-running"></span><span class="now-txt">${esc(t.now)}</span><span class="when">${ago(t.now_at)}</span></div>`;
+}
 
 // ---------- grouping ----------
 function groups(ts) {
@@ -101,7 +147,7 @@ function renderSidebar() {
         <span class="ttl">${esc(t.title || t.repo || "Untitled")}</span>
         ${t.open_questions ? `<span class="count">${t.open_questions}</span>` : `<span class="when" title="${fullTime(t.updated_at)}">${ago(t.updated_at, false)}</span>`}
       </div>
-      <div class="row2">${agentShort(t.agent)} · ${esc(plain(t.open_question || t.summary || t.last_message) || t.host)}</div>
+      <div class="row2">${agentShort(t.agent)} · ${esc(plain(t.open_question || (t.status === "running" && t.now) || t.summary || t.last_message) || t.host)}</div>
     </a>`;
   const sec = (name, xs) => xs.length ? `<div class="group"><span>${name}</span><span>${xs.length}</span></div>${xs.map(item).join("")}` : "";
   $("#threads").innerHTML = sec("Needs you", g.needs) + sec("Listening", g.idle) + sec("Running", g.running) + sec("Finished", g.finished)
@@ -119,13 +165,14 @@ function renderHome() {
   }
   state.deferHome = false;
   const g = groups(state.threads);
-  const meta = (t) => `<div class="card-meta"><span>🤖 ${agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
+  const meta = (t) => `<div class="card-meta"><span>🤖 ${HARNESS[t.agent_kind] || agentShort(t.agent)}</span>${t.repo ? `<span>📦 ${esc(t.repo.split("/").pop())}</span>` : ""}${t.host ? `<span>🖥 ${esc(t.host)}${t.worker_state === "paused" ? " · paused" : t.worker_state === "creating" ? " · starting" : ""}</span>` : ""}<span title="${fullTime(t.updated_at)}">⏱ ${ago(t.updated_at)}</span></div>`;
 
   const needCard = (t) => `
     <div class="card attn" data-thread="${t.id}">
       <div class="card-top"><span class="dot st-waiting"></span><a class="card-title" href="#/t/${t.id}">${esc(t.title || "Untitled")}</a>${t.open_questions > 1 ? `<span class="count">${t.open_questions}</span>` : ""}</div>
       ${meta(t)}
       <div class="question">${md(t.open_question)}</div>
+      ${choicesHTML({ id: t.open_question_id, thread_id: t.id, data: t.open_question_data, answered: false }, true)}
       <form class="quick" data-thread="${t.id}" data-reply="${t.open_question_id}">
         <textarea rows="1" placeholder="Answer…" enterkeyhint="send"></textarea><button class="btn">Send</button>
       </form>
@@ -143,7 +190,10 @@ function renderHome() {
     <div class="card clickable" data-href="#/t/${t.id}">
       <div class="card-top"><span class="dot st-running"></span><span class="card-title">${esc(t.title || "Untitled")}</span></div>
       ${meta(t)}
-      <div class="card-body">${esc(plain(t.last_message) || "Starting…")}</div>
+      ${nowLine(t)}
+      ${t.progress ? `<div class="card-progress">${progressBar(t.progress)}<span>${t.progress.done}/${t.progress.total}${t.progress.label ? " " + esc(t.progress.label) : ""}</span></div>` : ""}
+      <div class="card-body">${esc(plain(t.last_message) || (t.now ? "" : "Starting…"))}</div>
+      ${t.plan?.length ? `<div class="card-meta"><span>☑ Plan ${planCount(t.plan)}</span></div>` : ""}
       ${chips(t.artifacts)}
       <div class="card-meta"><span>Started ${ago(t.created_at)}</span></div>
     </div>`;
@@ -212,14 +262,15 @@ function renderThread() {
   } else if (t.status === "idle") {
     banner.className = "idle";
     banner.innerHTML = `<span class="b-ico">💬</span><div class="b-txt"><strong>Listening</strong>Its turn ended. Send a message and it picks up where it left off.</div>`;
-  } else if (t.status === "running") {
+  } else if (t.status === "running" && !t.now) { // with "now", the live panel says it
     banner.className = "running";
-    banner.innerHTML = `<span class="b-ico"><span class="dot st-running"></span></span><div class="b-txt">Working · last update ${ago(t.updated_at)}. Messages you send reach it at its next step.</div>`;
+    banner.innerHTML = `<span class="b-ico"><span class="dot st-running"></span></span><div class="b-txt">Working · last update ${ago(t.updated_at)}. Messages reach it at its next step; ⚡ interrupts it now.</div>`;
   } else {
     banner.className = "";
   }
   banner.hidden = !banner.className;
 
+  renderLive(t);
   const byId = Object.fromEntries(state.messages.map((m) => [m.id, m]));
   const box = $("#messages");
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
@@ -238,19 +289,59 @@ function renderThread() {
     }
     const human = m.author === "human";
     const quoted = m.reply_to && byId[m.reply_to] ? `<div class="quote">↪ ${esc(plain(byId[m.reply_to].body).slice(0, 140))}</div>` : "";
-    const label = m.kind === "ask" ? (m.answered ? "asked · answered" : "asked") : "";
+    const label = {
+      ask: m.answered ? "asked · answered" : "asked", decide: "📌 decision", blocked: "🚧 blocked",
+      diff: "diff", log: "log", interrupt: "⚡ interrupt", stop: "⏹ stop",
+    }[m.kind] || "";
     const btn = m.kind === "ask" && !m.answered ? `<button class="answer-btn" data-answer="${m.id}">Answer</button>` : "";
+    const picked = m.data?.choice ? `<div class="picked">✓ ${esc(m.data.label || "choice " + m.data.choice)}</div>` : "";
+    const text = m.body === "📎" ? "" : (m.data?.choice && m.body === m.data.label ? "" : md(m.body));
+    const content = m.kind === "diff" || m.kind === "log" ? blobHTML(m) : `${quoted}${picked}${text}${attachmentsHTML(m)}${choicesHTML(m)}`;
     return `<div class="msg ${human ? "human" : "agent"} ${m.kind} ${m.kind === "ask" && !m.answered ? "open" : ""}">
       <div class="avatar">${human ? "You" : "🤖"}</div>
       <div class="bubble"><div class="head"><b>${human ? "You" : agentShort(t.agent)}</b><span>${label}</span>${when}${btn}</div>
-      <div class="body">${quoted}${md(m.body)}</div></div></div>`;
+      <div class="body">${content}</div></div></div>`;
   }).join("");
   if (nearBottom || box.dataset.thread !== String(t.id)) box.scrollTop = box.scrollHeight;
   box.dataset.thread = String(t.id);
+  for (const d of box.querySelectorAll("details.blob")) if (openBlobs.has(d.dataset.blob)) { d.open = true; loadBlob(d); }
+  renderComposerTools();
 
   if (state.replyTo && !state.messages.some((m) => m.id === state.replyTo && !m.answered)) state.replyTo = null;
   if (state.replyTo === null && openQ) state.replyTo = openQ.id; // null = default; 0 = plain message
   renderReplying();
+}
+
+// The agent's live state: what it's doing now, its progress and its plan.
+function renderLive(t) {
+  const el = $("#live");
+  const plan = t.plan || [];
+  if (!plan.length && !t.progress && !t.now) { el.hidden = true; el.innerHTML = ""; return; }
+  if (state.planOpen === null) state.planOpen = matchMedia("(min-width: 761px)").matches;
+  el.hidden = false;
+  el.innerHTML = `
+    ${nowLine(t)}
+    ${t.progress ? `<div class="live-row">${progressBar(t.progress)}<span class="live-lbl">${t.progress.done}/${t.progress.total}${t.progress.label ? " · " + esc(t.progress.label) : ""}</span></div>` : ""}
+    ${plan.length ? `<details class="plan" ${state.planOpen ? "open" : ""}><summary>Plan <span class="muted">${planCount(plan)} done</span></summary>
+      <ol>${plan.map((p) => `<li class="${p.done ? "done" : ""}"><span class="box">${p.done ? "✓" : ""}</span>${esc(p.text)}</li>`).join("")}</ol></details>` : ""}`;
+  const d = $("details.plan", el);
+  if (d) d.ontoggle = () => { state.planOpen = d.open; };
+}
+
+const openBlobs = new Set(), blobCache = new Map();
+async function loadBlob(d) {
+  const id = d.dataset.blob, body = $(".blob-body", d);
+  try {
+    if (!blobCache.has(id)) {
+      const res = await fetch(`/api/attachments/${id}`);
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+      let txt = await res.text();
+      if (txt.length > 400_000) txt = txt.slice(0, 400_000) + "\n… (truncated; download for the rest)";
+      blobCache.set(id, txt);
+    }
+    const txt = blobCache.get(id);
+    body.innerHTML = d.classList.contains("diff") ? renderDiff(txt) : `<pre class="log">${esc(txt)}</pre>`;
+  } catch (e) { body.textContent = "Couldn't load: " + e.message; }
 }
 
 function renderReplying() {
@@ -282,7 +373,7 @@ async function loadThread(id) {
 async function route() {
   const m = location.hash.match(/^#\/t\/(\d+)/);
   const id = m ? Number(m[1]) : null;
-  if (id !== state.current) { state.replyTo = null; $("#input").value = ""; autoGrow($("#input")); }
+  if (id !== state.current) { state.replyTo = null; state.planOpen = null; $("#input").value = ""; autoGrow($("#input")); clearPending(); }
   state.current = id;
   $("#home").hidden = !!id;
   $("#thread").hidden = !id;
@@ -328,22 +419,106 @@ function submitOnEnter(ev, form) {
   if (ev.key === "Enter" && !ev.shiftKey && !coarse && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
 }
 
-$("#composer").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
+// ---------- composer: files, interrupt, stop ----------
+function renderPending() {
+  const el = $("#pending");
+  el.hidden = !state.pending.length;
+  el.innerHTML = state.pending.map((f, i) => `<span class="pend">${f.url ? `<img src="${f.url}" alt="">` : "📎"}<span>${esc(f.file.name || "pasted image")}</span><button type="button" data-unpend="${i}" aria-label="Remove">✕</button></span>`).join("");
+}
+function addFiles(files) {
+  for (const file of files) {
+    if (state.config.max_upload && file.size > state.config.max_upload) { alert(`${file.name} is larger than ${size(state.config.max_upload)}.`); continue; }
+    state.pending.push({ file, url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null });
+  }
+  renderPending();
+}
+function clearPending() {
+  for (const f of state.pending) if (f.url) URL.revokeObjectURL(f.url);
+  state.pending = [];
+  renderPending();
+}
+// The interrupt button shows while the agent works: with text it interrupts
+// (the agent drops what it's doing and reads your message); empty, it stops.
+function renderComposerTools() {
+  const t = state.thread, btn = $("#interrupt");
+  $("#attach").hidden = !state.config.attachments;
+  const working = t && (t.status === "running" || t.status === "waiting") && t.worker_state !== "creating";
+  btn.hidden = !working;
+  if (!working) return;
+  const hasText = $("#input").value.trim() || state.pending.length;
+  btn.innerHTML = hasText ? "⚡" : "⏹";
+  btn.title = hasText ? "Interrupt: stop the agent's current step and handle this message now" : "Stop the agent's current turn";
+  btn.setAttribute("aria-label", hasText ? "Interrupt with this message" : "Stop the agent");
+}
+async function send(kind) {
   const input = $("#input"), body = input.value.trim();
-  if (!body || !state.current) return;
-  $("#send").disabled = true;
+  if (!state.current || (!body && !state.pending.length && kind !== "stop")) return;
+  if (kind === "stop" && !confirm("Stop the agent's current turn? It keeps its context, and you can reply to continue.")) return;
+  for (const b of [$("#send"), $("#interrupt")]) b.disabled = true;
   try {
-    await sendHuman(state.current, body, state.replyTo);
+    const ids = [];
+    for (const f of state.pending) ids.push((await uploadFile(state.current, f.file)).id);
+    await sendHuman(state.current, body, kind === "say" ? state.replyTo : null, { kind, ...(ids.length ? { attachments: ids } : {}) });
     input.value = ""; autoGrow(input);
+    clearPending();
     state.replyTo = null;
     await loadThread(state.current);
   } catch (e) {
     alert("Couldn't send: " + e.message);
   } finally {
-    $("#send").disabled = false;
+    for (const b of [$("#send"), $("#interrupt")]) b.disabled = false;
+  }
+}
+$("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); send("say"); });
+$("#interrupt").addEventListener("click", () => send($("#input").value.trim() || state.pending.length ? "interrupt" : "stop"));
+$("#attach").addEventListener("click", () => $("#file-input").click());
+$("#file-input").addEventListener("change", (ev) => { addFiles(ev.target.files); ev.target.value = ""; renderComposerTools(); });
+$("#pending").addEventListener("click", (ev) => {
+  const i = ev.target.dataset?.unpend;
+  if (i === undefined) return;
+  const [f] = state.pending.splice(Number(i), 1);
+  if (f?.url) URL.revokeObjectURL(f.url);
+  renderPending(); renderComposerTools();
+});
+$("#input").addEventListener("paste", (ev) => {
+  const files = [...(ev.clipboardData?.files || [])];
+  if (files.length && state.config.attachments) { ev.preventDefault(); addFiles(files); renderComposerTools(); }
+});
+$("#input").addEventListener("input", renderComposerTools);
+
+// Answer buttons on questions with choices (thread view and home cards).
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button.choice");
+  if (!b) return;
+  const label = b.textContent.replace(/recommended$/, "").trim();
+  for (const x of b.parentElement.querySelectorAll("button")) x.disabled = true;
+  try {
+    await sendHuman(Number(b.dataset.thread), label, Number(b.dataset.q), { data: { choice: Number(b.dataset.choice), label } });
+    if (state.current) await loadThread(state.current); else await loadThreads();
+  } catch (e) {
+    alert("Couldn't send: " + e.message);
+    for (const x of b.parentElement.querySelectorAll("button")) x.disabled = false;
   }
 });
+
+// Diffs and logs load from the object store when opened.
+$("#messages").addEventListener("toggle", (ev) => {
+  const d = ev.target;
+  if (!d.matches?.("details.blob")) return;
+  if (d.open) { openBlobs.add(d.dataset.blob); loadBlob(d); } else openBlobs.delete(d.dataset.blob);
+}, true);
+
+// Images open full size.
+document.addEventListener("click", (ev) => {
+  const t = ev.target.closest("[data-lightbox]");
+  if (!t) return;
+  const lb = $("#lightbox"), url = `/api/attachments/${t.dataset.lightbox}`;
+  $("img", lb).src = url;
+  $(".lb-open", lb).href = url;
+  lb.showModal();
+});
+$("#lightbox").addEventListener("click", (ev) => { if (ev.target.tagName !== "A") $("#lightbox").close(); });
+
 $("#input").addEventListener("input", (ev) => autoGrow(ev.target));
 $("#input").addEventListener("keydown", (ev) => submitOnEnter(ev, $("#composer")));
 $("#messages").addEventListener("click", (ev) => {
@@ -402,7 +577,9 @@ function openNewTask() {
   const last = localStorage.getItem("hub.repo") || "";
   sel.innerHTML = `<option value="">No repository</option>` + (state.config.repos || []).map((r) => `<option ${r === last ? "selected" : ""}>${esc(r)}</option>`).join("");
   $("#task-model").placeholder = state.config.default_model ? `Default: ${state.config.default_model}` : "Default";
-  $("#task-hint").textContent = `Runs OpenCode on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
+  const lastH = localStorage.getItem("hub.harness") || state.config.default_harness || "opencode";
+  $("#task-harness").innerHTML = (state.config.harnesses || ["opencode"]).map((h) => `<option value="${h}" ${h === lastH ? "selected" : ""}>${HARNESS[h] || h}</option>`).join("");
+  $("#task-hint").textContent = `Runs the agent on a fresh VM. It pauses after ${state.config.pause_after || "10m"} without activity, wakes when you reply, and is deleted after ${state.config.delete_after || "72h"} of silence.`;
   $("#new-task").showModal();
   if (!coarse) $("#task-prompt").focus();
 }
@@ -412,13 +589,14 @@ $("#task-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {
     repo: $("#task-repo").value, prompt: $("#task-prompt").value.trim(),
-    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(),
+    title: $("#task-title").value.trim(), model: $("#task-model").value.trim(), harness: $("#task-harness").value,
   };
   if (!body.prompt) return;
   $("#task-submit").disabled = true;
   try {
     const { thread } = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     localStorage.setItem("hub.repo", body.repo);
+    localStorage.setItem("hub.harness", body.harness);
     $("#task-form").reset();
     $("#new-task").close();
     location.hash = `#/t/${thread.id}`;
@@ -436,6 +614,7 @@ setInterval(() => { renderSidebar(); if (state.current) renderThread(); else ren
 api("/api/config").then((c) => {
   state.config = c;
   for (const b of document.querySelectorAll("#sidebar .new-task-btn")) b.hidden = !c.launcher;
+  renderComposerTools();
   if (!state.current) renderHome();
 }).catch(console.error);
 loadThreads().then(route).catch((e) => { $("#home").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; });

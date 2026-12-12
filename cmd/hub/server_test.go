@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,5 +179,161 @@ func TestListenIsAtLeastOnce(t *testing.T) {
 	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/inbox", id), nil)
 	if n := len(out["inbox"].([]any)); n != 0 {
 		t.Fatalf("inbox after ack: %d, want 0", n)
+	}
+}
+
+func newBlobTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := &Blobs{store: &dirStore{root: t.TempDir()}, bucket: "test", maxUpload: 1 << 20}
+	ts := httptest.NewServer((&Server{store: store, broker: &Broker{}, http: http.DefaultClient, blobs: blobs}).routes())
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func upload(t *testing.T, ts *httptest.Server, tid int, name, ctype, body string, hdr ...string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/threads/%d/attachments?name=%s", ts.URL, tid, name), bytes.NewReader([]byte(body)))
+	req.Header.Set("Content-Type", ctype)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestAttachmentsLiveInTheBlobStore(t *testing.T) {
+	ts := newBlobTestServer(t)
+	vm := []string{"X-Exedev-Source-Vm", "w1"}
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"}, vm...)
+	tid := int(out["thread"].(map[string]any)["id"].(float64))
+
+	// The agent uploads a screenshot and asks about it.
+	png := "\x89PNG\r\n\x1a\nfake"
+	code, out := upload(t, ts, tid, "shot.png", "image/png", png, vm...)
+	if code != 201 {
+		t.Fatalf("upload: %d %v", code, out)
+	}
+	aid := out["attachment"].(map[string]any)["id"]
+	code, out = call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{
+		"kind": "ask", "body": "Look right?", "attachments": []any{aid},
+		"data": map[string]any{"choices": []string{"Yes", "No"}, "recommend": 1}}, vm...)
+	if code != 201 {
+		t.Fatalf("ask: %d %v", code, out)
+	}
+	m := out["message"].(map[string]any)
+	if as := m["attachments"].([]any); len(as) != 1 || as[0].(map[string]any)["name"] != "shot.png" {
+		t.Fatalf("attachments on message: %v", m["attachments"])
+	}
+	// An attachment can't be reused, or claimed from another thread.
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"body": "again", "attachments": []any{aid}}, vm...); code != 400 {
+		t.Fatalf("reusing an attachment: %d, want 400", code)
+	}
+
+	// You see it (inline, since it's a PNG) and answer with a choice.
+	resp, err := http.Get(fmt.Sprintf("%s/api/attachments/%v", ts.URL, aid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(b) != png || !strings.HasPrefix(resp.Header.Get("Content-Disposition"), "inline") {
+		t.Fatalf("download: %q %v", b, resp.Header)
+	}
+	qid := m["id"]
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"author": "human", "body": "Yes", "reply_to": qid, "data": map[string]any{"choice": 1, "label": "Yes"}})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/messages/%v/reply", qid), nil, vm...)
+	if out["reply"] == nil {
+		t.Fatalf("no reply: %v", out)
+	}
+
+	// HTML never renders inline from the hub's origin.
+	_, out = upload(t, ts, tid, "x.html", "text/html", "<script>alert(1)</script>", vm...)
+	hid := out["attachment"].(map[string]any)["id"]
+	resp, _ = http.Get(fmt.Sprintf("%s/api/attachments/%v", ts.URL, hid))
+	resp.Body.Close()
+	if resp.Header.Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(resp.Header.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("html served as %v", resp.Header)
+	}
+	// Agents can't upload as you, and other VMs can't read the file.
+	if code, _ := upload(t, ts, tid, "a.png&author=human", "image/png", png, vm...); code != 403 {
+		t.Fatalf("agent uploading as the human: %d, want 403", code)
+	}
+	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/attachments/%v", ts.URL, aid), nil)
+	req.Header.Set("X-Exedev-Source-Vm", "w2")
+	resp, _ = http.DefaultClient.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("other VM reading attachment: %d", resp.StatusCode)
+	}
+	// diff and log content must be a file, never message text.
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"kind": "diff", "body": "Diff"}, vm...); code != 400 {
+		t.Fatalf("diff without attachment: %d, want 400", code)
+	}
+}
+
+func TestThreadStateAndKinds(t *testing.T) {
+	ts := newTestServer(t)
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"})
+	tid := int(out["thread"].(map[string]any)["id"].(float64))
+	path := fmt.Sprintf("/api/threads/%d/state", tid)
+
+	call(t, ts, "POST", path, map[string]any{"now": "Running tests", "plan": []map[string]any{{"text": "a"}, {"text": "b"}}})
+	call(t, ts, "POST", path, map[string]any{"check": []int{2}, "add": []string{"c"}, "progress": map[string]any{"done": 1, "total": 3}})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d", tid), nil)
+	th := out["thread"].(map[string]any)
+	plan := th["plan"].([]any)
+	if th["now"] != "Running tests" || len(plan) != 3 || plan[1].(map[string]any)["done"] != true || th["progress"].(map[string]any)["total"] != 3.0 {
+		t.Fatalf("state: %v", th)
+	}
+	if code, _ := call(t, ts, "POST", path, map[string]any{"check": []int{9}}); code != 400 {
+		t.Fatalf("bad plan item: %d, want 400", code)
+	}
+	// "now" ends with the turn.
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/status", tid), map[string]string{"status": "idle"})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d", tid), nil)
+	if now := out["thread"].(map[string]any)["now"]; now != "" {
+		t.Fatalf("now after idle = %q", now)
+	}
+
+	// Kinds are checked per author.
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"kind": "interrupt", "body": "x"}); code != 400 {
+		t.Fatalf("agent interrupt: %d, want 400", code)
+	}
+	if code, _ := call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", tid), map[string]any{"kind": "ask", "body": "x", "data": map[string]any{"choices": []string{"a"}, "recommend": 3}}); code != 400 {
+		t.Fatalf("bad recommend: %d, want 400", code)
+	}
+}
+
+func TestListenUrgent(t *testing.T) {
+	ts := newTestServer(t)
+	_, out := call(t, ts, "POST", "/api/threads", map[string]string{"agent": "a"})
+	id := int(out["thread"].(map[string]any)["id"].(float64))
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", id), map[string]any{"author": "human", "body": "fyi"})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/listen?urgent=1", id), nil)
+	if n := len(out["messages"].([]any)); n != 0 {
+		t.Fatalf("urgent listen without interrupt: %d messages", n)
+	}
+	call(t, ts, "POST", fmt.Sprintf("/api/threads/%d/messages", id), map[string]any{"author": "human", "kind": "interrupt", "body": "stop that, do this"})
+	_, out = call(t, ts, "GET", fmt.Sprintf("/api/threads/%d/listen?urgent=1", id), nil)
+	if n := len(out["messages"].([]any)); n != 2 {
+		t.Fatalf("urgent listen: %d messages, want 2 (everything unacknowledged)", n)
+	}
+}
+
+func TestParsePlan(t *testing.T) {
+	got := parsePlan("- [x] one\n2. [ ] two\nthree\n\n* [X] four")
+	want := []PlanItem{{"one", true}, {"two", false}, {"three", false}, {"four", true}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v", got)
 	}
 }

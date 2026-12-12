@@ -6,23 +6,71 @@ you and your agents.
 
 ## hub
 
-Each agent task gets a thread. Agents post updates, ask you questions, and
-attach PRs and links with the `hub` CLI. You read and reply in a web UI that
-works on your phone, and you get a push notification when an agent asks
-something or finishes.
+Each agent task gets a thread. Agents decide what you see there: what
+they're doing right now, their plan, progress, updates, decisions,
+screenshots, diffs, logs, PRs, and questions with one-tap answers. You read
+and reply in a web UI that works on your phone, and you get a push
+notification when an agent asks something, is blocked, or finishes.
 
 ```
 hub join --agent opencode@laptop --kind opencode "Fix token expiry"
+hub now "Reproducing the bug"                # live status line (silent)
+hub plan - <<<$'[x] Reproduce\n[ ] Fix\n[ ] Test'    # live checklist (silent)
 hub say "Found it: the cache ignores expiry."
-hub ask "Migrate now or keep the shim?"     # -> question #42
+hub screenshot http://localhost:3000 --ask "Does the header look right?" --choice "Yes" --choice "No"
 hub wait 42                                  # blocks ≤90s, exit 3 = no answer yet
+hub diff                                     # your changes, stored as a file
 hub pr https://github.com/owner/repo/pull/7 "Fix token expiry"
 hub done "PR #7 open, CI green."
 ```
 
-Your replies reach the agent in the output of its next `hub` command (or
-through `hub wait` / `hub inbox`). See [`skill/hub/SKILL.md`](skill/hub/SKILL.md)
-for the agent-facing guide; install it as a skill in your agent of choice.
+See [`skill/hub/SKILL.md`](skill/hub/SKILL.md) for the agent-facing guide
+(`hub skill install` puts it where OpenCode, Pi, and others find it).
+
+### How you talk back
+
+| Path | When it reaches the agent |
+|---|---|
+| The task (first prompt) | `hub run` / **+ New task** → `hub agent` starts the harness with it |
+| **Send** while it works | Before its next model call (`hub agent` steers it in through the harness: OpenCode's session API, Pi's RPC `steer`). Also printed by any `hub` command the agent runs. |
+| **⚡ Interrupt** (Send with the ⚡ button) | Now: the current step is aborted and a new turn starts with your message |
+| **⏹ Stop** (⚡ button with no text) | Now: the turn is aborted; the thread waits for your next message |
+| **Send** after its turn ended | `hub agent` resumes the same session with it (VM woken first if paused) |
+| Answer buttons / reply to a question | `hub wait ID` returns it as `[picked choice N: …]` plus any text |
+| Images / files you attach | Images go to the model directly; other files as `hub get ID` instructions |
+
+Steering, interrupts, and resuming need `hub agent` (the listener) to be
+running the harness; an agent that only uses the CLI still sees your
+messages, interrupts included, in its `hub` command output.
+
+### Harnesses
+
+`hub agent` drives open-source agents only, through one interface (turn,
+steer, interrupt) with an implementation per harness:
+
+| | OpenCode | Pi |
+|---|---|---|
+| Turn | `opencode run --auto --session ses_hubthread<ID>` | `pi --mode rpc --session-id hubthread-<ID>`, `prompt` |
+| Steer | `POST /api/session/{id}/prompt` `delivery: steer` | RPC `steer` |
+| Interrupt / stop | `POST /api/session/{id}/interrupt` | RPC `abort` |
+| Images you send | `--file` / prompt `files` | `images` |
+
+Pick one per task (`hub run --harness pi`, or in the New task dialog).
+`HUB_DEFAULT_HARNESS` sets the default. Something a harness can't do fails
+with an error naming the harness.
+
+### Files and the object store
+
+Nothing heavy lives in SQLite. Screenshots, uploads, diffs, and logs are
+objects in an S3-compatible store; the database keeps an index (bucket, key,
+name, type, size, sha256, expiry) and messages refer to attachments by id.
+Each attachment records its own bucket, so new uploads can move to another
+bucket or provider without stranding old ones. On the hub VM,
+[`deploy/s3.sh`](deploy/s3.sh) runs **versitygw** on `127.0.0.1:7070`
+(POSIX backend under `~/.local/share/hub/s3`). The hub only speaks S3, so
+switching to AWS S3, R2, or B2 means changing `HUB_S3_*`. Files are served
+back through the hub (same login); only PNG, JPEG, GIF, WebP, and plain text
+render inline, everything else downloads.
 
 ### How it fits together
 
@@ -52,10 +100,15 @@ for the agent-facing guide; install it as a skill in your agent of choice.
 | GET | `/api/threads?status=running,waiting&limit=N` | list threads |
 | POST | `/api/threads` | `{agent, kind, host, title, repo, branch, cwd}` → join |
 | GET | `/api/threads/{id}` | thread + messages |
-| POST | `/api/threads/{id}/messages` | `{author: agent\|human, kind: say\|ask, body, reply_to}` |
-| POST | `/api/threads/{id}/status` | `{status: running\|waiting\|done\|failed, summary}` |
+| POST | `/api/threads/{id}/messages` | `{author, kind, body, data, attachments: [ids], reply_to, notify}`; agent kinds `say ask decide blocked diff log`, human kinds `say interrupt stop`; ask `data: {choices, recommend, confirm}`, answer `data: {choice, label}` |
+| POST | `/api/threads/{id}/state` | `{now, plan, add, check, uncheck, progress: {done,total,label}, summary}` (live state, no notification) |
+| POST | `/api/threads/{id}/status` | `{status: running\|waiting\|idle\|done\|failed, summary}` |
 | POST | `/api/threads/{id}/artifacts` | `{kind: pr\|link, url, label}` |
+| POST | `/api/threads/{id}/attachments?name=N[&author=human]` | raw file body → `{attachment}` (object store + index) |
+| GET | `/api/attachments/{id}[?download=1]` | the file |
 | GET | `/api/threads/{id}/inbox?wait=S&peek=1` | unread human messages (long-poll) |
+| GET | `/api/threads/{id}/listen?wait=S[&urgent=1]` | unacknowledged human messages for `hub agent` (urgent: only wake for interrupt/stop) |
+| POST | `/api/threads/{id}/ack` | `{upto}`: the listener delivered messages up to this id |
 | GET | `/api/messages/{id}/reply?wait=S` | the answer to a question (long-poll) |
 | GET | `/api/events` | server-sent events for every change |
 
@@ -67,7 +120,8 @@ same response.
 ```
 go test ./...
 go build -o bin/hub ./cmd/hub
-./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db --notify-url off
+HUB_BLOB_DIR=/tmp/hub-blobs ./bin/hub serve --addr 127.0.0.1:8899 --db /tmp/hub.db --notify-url off
+deploy/s3.sh sam-agent-hub          # once: the S3-compatible store for attachments
 deploy/deploy.sh sam-agent-hub      # build, upload, (re)start the service
 ```
 
@@ -81,11 +135,13 @@ turns a fresh VM into a worker set up like your own machine:
    and records the hub's address in `~/.config/hub/url`
 2. applies your `dotfiles` with chezmoi through the GitHub integration:
    OpenCode config, profiles, skills, AGENTS.md
-3. installs the hub skill for OpenCode, Claude Code, Codex and Pi
-4. points OpenCode (and the litellm-media tools) at your LiteLLM gateway
-   through the `litellm` exe.dev integration, since workers aren't on your
-   tailnet, and makes `litellm/claude-sonnet-5-5` the default model
-   (`WORKER_MODEL` to change it)
+3. installs Pi if it's missing, and the hub skill for OpenCode, Pi and others
+4. points OpenCode, Pi (`~/.pi/agent/models.json` from the dotfiles), and the
+   litellm-media tools at your LiteLLM gateway through the `litellm` exe.dev
+   integration, since workers aren't on your tailnet, and makes
+   `litellm/claude-sonnet-5-5` OpenCode's default model (`WORKER_MODEL` to
+   change it)
+5. installs a headless Chrome in the background for `hub screenshot`
 
 ```
 printf '#!/bin/bash\ncurl -fsSL --retry 10 --retry-all-errors https://hub.int.exe.xyz/bootstrap.sh -o /tmp/b.sh && bash /tmp/b.sh\n' |
@@ -96,7 +152,8 @@ printf '#!/bin/bash\ncurl -fsSL --retry 10 --retry-all-errors https://hub.int.ex
 The VM exists in about a second and the bootstrap finishes about 20 seconds
 later. Its log is `~/hub-bootstrap.log`; `~/.hub-bootstrap-ok` marks success.
 
-**OpenCode is the default worker agent**, and workers use your LiteLLM models.
+**OpenCode is the default worker agent** (Pi with `--harness pi`), and
+workers use your LiteLLM models.
 
 How workers reach LiteLLM without holding a key:
 
@@ -122,13 +179,14 @@ hub run --repo samchristensen/bigtuna-blog "Add tags under each post; push to ma
 ```
 
 The hub creates a fresh VM for it, the worker bootstrap sets it up, the repo
-is cloned to `~/work`, and `hub agent` runs OpenCode on the task. The thread
-exists from the moment you submit, owned by the new VM.
+is cloned to `~/work`, and `hub agent` runs the agent (OpenCode or Pi) on the
+task. The thread exists from the moment you submit, owned by the new VM.
 
-**Talking to it.** `hub agent` stays alive after OpenCode's turn: your next
-message resumes the same OpenCode session (`ses_hubthread<ID>`), with all its
-context. Delivery is at-least-once (`/listen` + `/ack`), so a reply sent
-while the VM is paused or a connection drops is never lost.
+**Talking to it.** While the agent works, your messages are steered into its
+turn and ⚡/⏹ interrupt or stop it (see "How you talk back"). `hub agent`
+stays alive after the turn: your next message resumes the same session, with
+all its context. Delivery is at-least-once (`/listen` + `/ack`), so a reply
+sent while the VM is paused or a connection drops is never lost.
 
 **Lifecycle** (configurable in `/etc/default/hub`, see `deploy/hub.env.example`):
 
@@ -156,3 +214,8 @@ can't start other workers.
 3. GitHub events: PRs, CI, and reviews flow into threads automatically
 4. ~~Task dispatch: a worker VM per task, conversation via `hub agent`, pause/wake/delete~~
 5. Self-deploy: the hub updates itself when `main` changes
+6. ~~Live state, rich messages, attachments in an object store, steer/interrupt/stop, Pi~~
+7. Harness dialogs (OpenCode permission prompts, Pi extension dialogs) as hub
+   questions instead of auto-approve/cancel
+8. Retention: a sweeper for expired attachments (`expires_at`,
+   `HUB_BLOB_RETENTION`), or bucket lifecycle rules

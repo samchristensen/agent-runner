@@ -22,11 +22,13 @@ type Launcher struct {
 	repos        map[string]string // "owner/repo" -> GitHub integration name
 	hubURL       string            // the hub as seen from workers
 	defaultModel string
-	gitName      string
-	gitEmail     string
-	vmPrefix     string
-	pauseAfter   time.Duration
-	deleteAfter  time.Duration
+	// The agent a task runs unless it picks one: opencode or pi.
+	defaultHarness string
+	gitName        string
+	gitEmail       string
+	vmPrefix       string
+	pauseAfter     time.Duration
+	deleteAfter    time.Duration
 }
 
 func loadLauncher() (*Launcher, error) {
@@ -39,19 +41,23 @@ func loadLauncher() (*Launcher, error) {
 		return nil, fmt.Errorf("HUB_EXE_TOKEN_FILE: %w", err)
 	}
 	l := &Launcher{
-		exe:          newExeClient(strings.TrimSpace(string(b))),
-		repos:        map[string]string{},
-		hubURL:       env("HUB_WORKER_HUB_URL", "https://hub.int.exe.xyz"),
-		defaultModel: os.Getenv("HUB_DEFAULT_MODEL"),
-		gitName:      os.Getenv("HUB_GIT_NAME"),
-		gitEmail:     os.Getenv("HUB_GIT_EMAIL"),
-		vmPrefix:     env("HUB_VM_PREFIX", "hubw"),
+		exe:            newExeClient(strings.TrimSpace(string(b))),
+		repos:          map[string]string{},
+		hubURL:         env("HUB_WORKER_HUB_URL", "https://hub.int.exe.xyz"),
+		defaultModel:   os.Getenv("HUB_DEFAULT_MODEL"),
+		defaultHarness: env("HUB_DEFAULT_HARNESS", "opencode"),
+		gitName:        os.Getenv("HUB_GIT_NAME"),
+		gitEmail:       os.Getenv("HUB_GIT_EMAIL"),
+		vmPrefix:       env("HUB_VM_PREFIX", "hubw"),
 	}
 	// HUB_REPOS="owner/repo=integration,owner/other=integration2"
 	for _, pair := range strings.Split(os.Getenv("HUB_REPOS"), ",") {
 		if repo, integ, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
 			l.repos[repo] = integ
 		}
+	}
+	if _, ok := harnesses[l.defaultHarness]; !ok {
+		return nil, fmt.Errorf("HUB_DEFAULT_HARNESS: unknown harness %q (supported: %s)", l.defaultHarness, harnessNames())
 	}
 	if l.pauseAfter, err = time.ParseDuration(env("HUB_PAUSE_AFTER", "10m")); err != nil {
 		return nil, fmt.Errorf("HUB_PAUSE_AFTER: %w", err)
@@ -74,8 +80,13 @@ func (l *Launcher) repoList() []string {
 // ---------- HTTP ----------
 
 func (s *Server) config(w http.ResponseWriter, r *http.Request) {
-	cfg := map[string]any{"launcher": s.launcher != nil}
+	cfg := map[string]any{"launcher": s.launcher != nil, "attachments": s.blobs != nil}
+	if s.blobs != nil {
+		cfg["max_upload"] = s.blobs.maxUpload
+	}
 	if l := s.launcher; l != nil {
+		cfg["harnesses"] = []string{"opencode", "pi"}
+		cfg["default_harness"] = l.defaultHarness
 		cfg["repos"] = l.repoList()
 		cfg["default_model"] = l.defaultModel
 		cfg["pause_after"] = l.pauseAfter.String()
@@ -97,12 +108,20 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Repo   string `json:"repo"`
-		Prompt string `json:"prompt"`
-		Title  string `json:"title"`
-		Model  string `json:"model"`
+		Repo    string `json:"repo"`
+		Prompt  string `json:"prompt"`
+		Title   string `json:"title"`
+		Model   string `json:"model"`
+		Harness string `json:"harness"`
 	}
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Harness == "" {
+		in.Harness = l.defaultHarness
+	}
+	if _, ok := harnesses[in.Harness]; !ok {
+		httpError(w, http.StatusBadRequest, fmt.Sprintf("unknown harness %q (supported: %s)", in.Harness, harnessNames()))
 		return
 	}
 	in.Prompt = strings.TrimSpace(in.Prompt)
@@ -125,13 +144,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	suffix := make([]byte, 3)
 	rand.Read(suffix)
 	vm := fmt.Sprintf("%s-%s", l.vmPrefix, hex.EncodeToString(suffix))
-	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
+	t, err := s.store.CreateTask(r.Context(), TaskInput{VM: vm, Harness: in.Harness, Repo: in.Repo, Title: in.Title, Prompt: in.Prompt, Model: in.Model})
 	if err != nil {
 		storeError(w, err)
 		return
 	}
 	s.broker.Publish(Event{Type: "thread", ThreadID: t.ID})
-	go s.launch(t.ID, vm, in.Repo, in.Model, in.Title, in.Prompt)
+	go s.launch(t.ID, vm, in.Harness, in.Repo, in.Model, in.Title, in.Prompt)
 	writeJSON(w, http.StatusCreated, map[string]any{"thread": t})
 }
 
@@ -203,7 +222,7 @@ curl -fsSL --retry 10 --retry-all-errors %s/bootstrap.sh -o /tmp/hub-bootstrap.s
 
 // launch creates the VM, waits for the bootstrap, clones the repo, and
 // starts `hub agent` on it. Failures land in the thread.
-func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
+func (s *Server) launch(tid int64, vm, harness, repo, model, title, prompt string) {
 	l := s.launcher
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -261,7 +280,7 @@ func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
 		script += "mkdir -p " + workdir + "\n"
 	}
 	script += fmt.Sprintf("echo %s | base64 -d > ~/task.md\n", base64.StdEncoding.EncodeToString([]byte(prompt)))
-	script += l.agentUnit(tid, model, title, false)
+	script += l.agentUnit(tid, harness, model, title, false)
 	out, code, err := l.exe.ssh(ctx, vm, script)
 	if err != nil || code != 0 {
 		if err == nil {
@@ -275,15 +294,15 @@ func (s *Server) launch(tid int64, vm, repo, model, title, prompt string) {
 	if m == "" {
 		m = "its default model"
 	}
-	s.note(tid, "OpenCode started on %s with %s.", vm, m)
+	s.note(tid, "%s started on %s with %s.", map[string]string{"opencode": "OpenCode", "pi": "Pi"}[harness], vm, m)
 }
 
 // agentUnit returns a script that (re)starts `hub agent` for a thread as a
 // transient systemd unit: it survives the SSH session, logs to ~/agent.log,
 // and is easy to inspect (systemctl status hub-agent). With resume, it only
-// listens: the next message from you resumes the saved OpenCode session.
-func (l *Launcher) agentUnit(tid int64, model, title string, resume bool) string {
-	args := []string{"/home/exedev/.local/bin/hub", "agent", "-t", fmt.Sprint(tid)}
+// listens: the next message from you resumes the saved agent session.
+func (l *Launcher) agentUnit(tid int64, harness, model, title string, resume bool) string {
+	args := []string{"/home/exedev/.local/bin/hub", "agent", "-t", fmt.Sprint(tid), "--harness", harness}
 	if model != "" {
 		args = append(args, "--model", shq(model))
 	}
@@ -300,6 +319,7 @@ sudo systemctl stop hub-agent 2>/dev/null || true
 sudo systemctl reset-failed hub-agent 2>/dev/null || true
 sudo systemd-run --unit=hub-agent --uid=exedev --working-directory=$HOME/work \
   --setenv=HOME=$HOME --setenv=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv=HUB_URL=%[1]s \
+  --setenv=LITELLM_API_KEY=injected-by-exe \
   %[2]s-p StandardOutput=append:$HOME/agent.log -p StandardError=append:$HOME/agent.log \
   %[3]s
 echo started
@@ -326,7 +346,7 @@ func (s *Server) resumeWorker(ctx context.Context, w Worker) error {
 			return err
 		}
 	}
-	out, code, err := s.launcher.exe.ssh(ctx, w.VM, s.launcher.agentUnit(w.ThreadID, w.Model, "", true))
+	out, code, err := s.launcher.exe.ssh(ctx, w.VM, s.launcher.agentUnit(w.ThreadID, w.Harness, w.Model, "", true))
 	if err == nil && code != 0 {
 		err = fmt.Errorf("restarting the listener: exit %d: %s", code, strings.TrimSpace(out))
 	}

@@ -27,6 +27,7 @@ var assetsFS embed.FS
 
 const (
 	maxBody    = 64 << 10
+	maxText    = 32 << 10 // message text; longer content goes to the object store (hub log/diff/attach)
 	maxWait    = 10 * time.Minute
 	defaultMax = 200
 )
@@ -77,6 +78,7 @@ type Server struct {
 	notifyURL string
 	http      *http.Client
 	launcher  *Launcher // nil unless the hub may start worker VMs
+	blobs     *Blobs    // nil unless attachments are configured
 }
 
 func (s *Server) routes() http.Handler {
@@ -88,6 +90,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/threads/{id}/messages", s.postMessage)
 	mux.HandleFunc("POST /api/threads/{id}/status", s.postStatus)
 	mux.HandleFunc("POST /api/threads/{id}/artifacts", s.postArtifact)
+	mux.HandleFunc("POST /api/threads/{id}/state", s.postState)
+	mux.HandleFunc("POST /api/threads/{id}/attachments", s.postAttachment)
+	mux.HandleFunc("GET /api/attachments/{id}", s.getAttachment)
 	mux.HandleFunc("GET /api/threads/{id}/inbox", s.getInbox)
 	mux.HandleFunc("GET /api/messages/{id}/reply", s.getReply)
 	mux.HandleFunc("GET /api/threads/{id}/listen", s.listen)
@@ -180,7 +185,11 @@ func storeError(w http.ResponseWriter, err error) {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	return readJSONMax(w, r, v, maxBody)
+}
+
+func readJSONMax(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		httpError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
@@ -282,10 +291,16 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Author  string `json:"author"`
-		Kind    string `json:"kind"`
-		Body    string `json:"body"`
-		ReplyTo *int64 `json:"reply_to"`
+		Author  string          `json:"author"`
+		Kind    string          `json:"kind"`
+		Body    string          `json:"body"`
+		Data    json.RawMessage `json:"data"`
+		ReplyTo *int64          `json:"reply_to"`
+		// Files uploaded first with POST /api/threads/{id}/attachments.
+		Attachments []int64 `json:"attachments"`
+		// Push notification: nil = the default for the kind (questions and
+		// blockers notify, everything else doesn't).
+		Notify *bool `json:"notify"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -296,34 +311,74 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if in.Kind == "" {
 		in.Kind = "say"
 	}
-	if in.Author != "agent" && in.Author != "human" {
+	switch in.Author {
+	case "agent":
+		if !agentKinds[in.Kind] {
+			httpError(w, http.StatusBadRequest, "kind must be one of say, ask, decide, blocked, diff, log")
+			return
+		}
+	case "human":
+		if callerVM(r) != "" {
+			httpError(w, http.StatusForbidden, "agents can't post as the human")
+			return
+		}
+		if !humanKinds[in.Kind] {
+			httpError(w, http.StatusBadRequest, "kind must be say, interrupt, or stop")
+			return
+		}
+	default:
 		httpError(w, http.StatusBadRequest, "author must be agent or human")
 		return
 	}
-	if in.Author == "human" && callerVM(r) != "" {
-		httpError(w, http.StatusForbidden, "agents can't post as the human")
-		return
-	}
-	if in.Kind != "say" && in.Kind != "ask" {
-		httpError(w, http.StatusBadRequest, "kind must be say or ask")
-		return
+	if in.Kind == "stop" && strings.TrimSpace(in.Body) == "" {
+		in.Body = "Stop."
 	}
 	if strings.TrimSpace(in.Body) == "" {
-		httpError(w, http.StatusBadRequest, "body is required")
+		if len(in.Attachments) == 0 {
+			httpError(w, http.StatusBadRequest, "body is required")
+			return
+		}
+		in.Body = "📎"
+	}
+	if len(in.Body) > maxText {
+		httpError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("message text is over %d KiB; put long content in a file (hub log, hub diff, hub attach)", maxText>>10))
+		return
+	}
+	if blobKinds[in.Kind] && len(in.Attachments) != 1 {
+		httpError(w, http.StatusBadRequest, in.Kind+" messages need exactly one attachment holding the content")
+		return
+	}
+	if len(in.Attachments) > 10 {
+		httpError(w, http.StatusBadRequest, "at most 10 attachments per message")
+		return
+	}
+	data, err := messageData(in.Kind, in.Data)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if _, ok := s.ownThread(w, r, id); !ok {
 		return
 	}
 	in.Body = publicLinks.Replace(in.Body)
-	m, err := s.store.AddMessage(r.Context(), id, in.Author, in.Kind, in.Body, in.ReplyTo)
+	m, err := s.store.AddMessage(r.Context(), id, in.Author, in.Kind, in.Body, in.ReplyTo, data, in.Attachments...)
 	if err != nil {
 		storeError(w, err)
 		return
 	}
 	s.broker.Publish(Event{Type: "message", ThreadID: id, MessageID: m.ID})
-	if m.Kind == "ask" && m.Author == "agent" {
-		s.notifyThread(id, "❓ %s asks", m.Body)
+	if m.Author == "agent" {
+		notify := m.Kind == "ask" || m.Kind == "blocked"
+		if in.Notify != nil {
+			notify = *in.Notify
+		}
+		if notify {
+			title := map[string]string{"ask": "❓ %s asks", "blocked": "🚧 %s is blocked"}[m.Kind]
+			if title == "" {
+				title = "💬 %s"
+			}
+			s.notifyThread(id, title, m.Body)
+		}
 	}
 	if m.Author == "human" {
 		go s.wake(id)
@@ -333,6 +388,43 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		resp = s.withInbox(r, id, resp)
 	}
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// messageData checks and normalizes a message's kind-specific data.
+func messageData(kind string, raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	if len(raw) > 32<<10 {
+		return "", errors.New("data is too large (max 32 KiB)")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", errors.New("data must be a JSON object")
+	}
+	if kind == "ask" {
+		var d struct {
+			Choices   []string `json:"choices"`
+			Recommend int      `json:"recommend"` // 1-based, 0 = none
+			Confirm   bool     `json:"confirm"`
+		}
+		if err := json.Unmarshal(raw, &d); err != nil {
+			return "", fmt.Errorf("ask data: %v", err)
+		}
+		if len(d.Choices) > 12 {
+			return "", errors.New("at most 12 choices")
+		}
+		for i, c := range d.Choices {
+			if strings.TrimSpace(c) == "" || len(c) > 300 {
+				return "", fmt.Errorf("choice %d must be 1-300 characters", i+1)
+			}
+		}
+		if d.Recommend < 0 || d.Recommend > len(d.Choices) {
+			return "", fmt.Errorf("recommend must be a choice number (1-%d)", len(d.Choices))
+		}
+	}
+	b, _ := json.Marshal(obj)
+	return string(b), nil
 }
 
 func (s *Server) postStatus(w http.ResponseWriter, r *http.Request) {
@@ -469,17 +561,28 @@ func (s *Server) listen(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.ownThread(w, r, id); !ok {
 		return
 	}
+	// urgent=1 waits for an interrupt or stop, for listeners that can't
+	// hand ordinary messages to a running agent.
+	urgent := r.URL.Query().Get("urgent") == "1"
 	var msgs []Message
 	err := s.waitFor(r.Context(), id, waitParam(r), func() (bool, error) {
 		var err error
 		msgs, err = s.store.Listen(r.Context(), id)
-		return len(msgs) > 0, err
+		if !urgent {
+			return len(msgs) > 0, err
+		}
+		for _, m := range msgs {
+			if m.Kind == "interrupt" || m.Kind == "stop" {
+				return true, err
+			}
+		}
+		return false, err
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		storeError(w, err)
 		return
 	}
-	if msgs == nil {
+	if msgs == nil || (urgent && !hasUrgent(msgs)) {
 		msgs = []Message{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
@@ -650,4 +753,13 @@ func (s *Server) downloadSelf(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, exe)
+}
+
+func hasUrgent(ms []Message) bool {
+	for _, m := range ms {
+		if m.Kind == "interrupt" || m.Kind == "stop" {
+			return true
+		}
+	}
+	return false
 }
