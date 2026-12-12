@@ -1,0 +1,12 @@
+[Unit]
+Description=forge-auth: exe.dev identity -> Forgejo login (agent-runner cmd/forge-auth)
+After=forgejo.service
+Requires=forgejo.service
+[Service]
+ExecStart=/usr/local/bin/forge-auth --addr :8000 --upstream http://127.0.0.1:3000
+Environment=FORGE_OWNER_EMAIL=you@example.com FORGE_OWNER_USER=sam FORGE_PUBLIC_HOST=sam-forgejo.exe.xyz FORGE_AUTH_TOKEN_FILE=%d/token
+DynamicUser=yes
+LoadCredential=token:/etc/forge-auth/token
+Restart=always
+[Install]
+WantedBy=multi-user.target

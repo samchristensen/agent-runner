@@ -65,8 +65,8 @@ mkdir -p ~/.local/share/hub/autodeploy
 if MAIN="$(git ls-remote https://github.int.exe.xyz/samchristensen/agent-runner.git refs/heads/main 2>/dev/null | cut -f1)" && [ -n "$MAIN" ]; then
   echo "$MAIN" > ~/.local/share/hub/autodeploy/deployed
 else
-  echo "warning: can't read main from GitHub; attach the repo's GitHub integration to this VM:"
-  echo "  ssh exe.dev int attach samchristensen-agent-runner vm:$VM"
+  echo "warning: can't read main from GitHub; attach the repo's read-only GitHub integration to this VM:"
+  echo "  ssh exe.dev int attach samchristensen-agent-runner-ro vm:$VM"
 fi
 EOF
 

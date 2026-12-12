@@ -154,6 +154,9 @@ func (s *Server) vmViews(ctx context.Context, maxAge time.Duration) ([]VMView, t
 // ---------- HTTP ----------
 
 func (s *Server) listVMs(w http.ResponseWriter, r *http.Request) {
+	if !humanOnly(w, r, "the VM list") {
+		return
+	}
 	if s.launcher == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "vms": []VMView{}})
 		return

@@ -105,6 +105,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/push/test", s.pushTest)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("POST /api/route", s.routeTask)
+	mux.HandleFunc("POST /api/merge-check", s.mergeCheckHandler)
+	mux.HandleFunc("GET /api/threads/{id}/merge", s.mergePolicy)
+	mux.HandleFunc("POST /api/threads/{id}/merge", s.setMergePolicy)
 	mux.HandleFunc("POST /api/threads/{id}/worker", s.workerAction)
 	mux.HandleFunc("GET /api/vms", s.listVMs)
 	mux.HandleFunc("POST /api/vms/{name}", s.vmAction)
@@ -144,6 +147,18 @@ func (s *Server) auth(next http.Handler) http.Handler {
 // Requests from a VM are held to that VM's own threads and can never speak
 // as the human; browsers, VM tokens, and localhost see everything.
 func callerVM(r *http.Request) string { return r.Header.Get("X-Exedev-Source-Vm") }
+
+// humanOnly refuses requests that come from a VM (a worker or any other
+// machine on a peer integration) with 403 and reports whether the caller may
+// go on. Use it for routes only the web UI needs: they list metadata about
+// your machines or spend LiteLLM budget.
+func humanOnly(w http.ResponseWriter, r *http.Request, what string) bool {
+	if callerVM(r) != "" {
+		httpError(w, http.StatusForbidden, "only the human can use "+what+" (it's for the web UI)")
+		return false
+	}
+	return true
+}
 
 // ownThread loads a thread and checks the caller may act on it. It writes
 // the error response itself.

@@ -99,6 +99,36 @@ func TestAuthRejectsUnvouchedProxyTraffic(t *testing.T) {
 	}
 }
 
+// Routes for the web UI only: VMs (workers included) get 403, the human gets
+// the usual answer. This test hub has no launcher, so routing answers 503.
+func TestUIOnlyRoutesRefuseVMs(t *testing.T) {
+	ts := newTestServer(t)
+	cases := []struct {
+		method, path string
+		body         any
+		human        int
+	}{
+		{"GET", "/api/vms", nil, 200},
+		{"GET", "/api/vms?fresh=1", nil, 200},
+		{"GET", "/api/config", nil, 200},
+		{"POST", "/api/route", map[string]string{"prompt": "fix the README typo"}, 503},
+	}
+	for _, c := range cases {
+		t.Run(c.method+" "+c.path, func(t *testing.T) {
+			code, out := call(t, ts, c.method, c.path, c.body, "X-Exedev-Source-Vm", "some-vm")
+			if code != http.StatusForbidden {
+				t.Fatalf("from a VM: got %d %v, want 403", code, out)
+			}
+			if msg, _ := out["error"].(string); !strings.Contains(msg, "only the human") {
+				t.Errorf("from a VM: error %q should say only the human may", msg)
+			}
+			if code, out := call(t, ts, c.method, c.path, c.body, "X-ExeDev-Email", "me@example.com"); code != c.human {
+				t.Fatalf("from the human: got %d %v, want %d", code, out, c.human)
+			}
+		})
+	}
+}
+
 func TestParseArgs(t *testing.T) {
 	p, err := parseArgs([]string{"fix", "-t", "4", "-1", "test", "--json"}, map[string]string{"thread": "t"}, []string{"json"}, true)
 	if err != nil {
